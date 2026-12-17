@@ -4,7 +4,7 @@ dist/
 target/
 apps/*/target/
 installer/logs/
-installer/awr-opencode-notch-setup.exe
+installer/AgentWorkReceipt-Setup.exe
 
 # Test and runtime artifacts
 *.local.*
@@ -31,6 +31,12 @@ opencode-spool.jsonl.*
 *.webp
 *.ico
 *.icns
+
+# Real UI captures referenced by README.md and INSTALL.md (everything else stays ignored)
+!docs/assets/
+!docs/assets/*.png
+!docs/assets/*.webp
+!docs/assets/*.gif
 
 # Local databases and journals
 *.db

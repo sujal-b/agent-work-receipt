@@ -1,0 +1,137 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    name: Build & Publish Windows Release
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@8fccf151e3ba8038c30f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: npm
+
+      - name: Set up Rust stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch pin
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+
+      - name: Ensure NSIS is available
+        shell: pwsh
+        run: |
+          $nsis = "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
+          if (-not (Test-Path $nsis) -and -not (Get-Command makensis -ErrorAction SilentlyContinue)) {
+            choco install nsis -y --no-progress
+          }
+
+      - name: Install JavaScript dependencies
+        run: npm ci
+
+      - name: Verify release tag matches version
+        shell: pwsh
+        env:
+          TAG_INPUT: ${{ inputs.tag }}
+        run: |
+          $tag = if ($env:TAG_INPUT) { $env:TAG_INPUT } else { $env:GITHUB_REF_NAME }
+          $ver = $tag.TrimStart('v')
+          $pkgVer = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          if ($ver -ne $pkgVer) { throw "Release tag '$tag' does not match package.json version '$pkgVer'" }
+          $nsi = Get-Content installer/installer.nsi -Raw
+          if ($nsi -notmatch [regex]::Escape("!define APP_VERSION `"$ver`"")) { throw "installer.nsi APP_VERSION does not match '$ver'" }
+          $setup = Get-Content scripts/setup.ps1 -Raw
+          if ($setup -notmatch [regex]::Escape("`$Version = `"$ver`"")) { throw "scripts/setup.ps1 `$Version does not match '$ver'" }
+
+      - name: Verify before packaging
+        run: |
+          npm run typecheck
+          npm run lint
+          npm run format:check
+          npm run audit
+          npm test
+          cargo fmt --manifest-path apps/daemon/Cargo.toml --check
+          cargo fmt --manifest-path apps/notch/Cargo.toml --check
+          cargo clippy --manifest-path apps/daemon/Cargo.toml --all-targets --locked -- -D warnings
+          cargo clippy --manifest-path apps/notch/Cargo.toml --all-targets --locked -- -D warnings
+          cargo test --manifest-path apps/daemon/Cargo.toml --locked
+          cargo test --manifest-path apps/notch/Cargo.toml --locked
+
+      - name: Build release binaries
+        run: node scripts/build.mjs
+
+      - name: Build installer
+        run: node installer/build.mjs --skip-build
+
+      - name: Smoke test installer
+        run: node installer/smoke-installer.mjs
+
+      - name: Generate SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $files = @(
+            "installer\AgentWorkReceipt-Setup.exe",
+            "apps\notch\target\release\awr-notch.exe",
+            "apps\daemon\target\release\awr-daemon.exe",
+            "plugins\opencode\awr-bridge.js"
+          )
+          $lines = foreach ($f in $files) {
+            $hash = (Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash.ToLowerInvariant()
+            $name = Split-Path -Leaf $f
+            "$hash  $name"
+          }
+          $lines | Set-Content -Path "installer\SHA256SUMS.txt" -Encoding ascii
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_INPUT: ${{ inputs.tag }}
+        run: |
+          $tag = if ($env:TAG_INPUT) { $env:TAG_INPUT } else { $env:GITHUB_REF_NAME }
+          $notes = @"
+          Windows 10/11 x64 per-user release of **Agent Work Receipt — OpenCode Notch**.
+
+          ### Quick install
+          1. Download ``AgentWorkReceipt-Setup.exe`` and verify its checksum against ``SHA256SUMS.txt``:
+             ``````powershell
+             Get-FileHash .\AgentWorkReceipt-Setup.exe -Algorithm SHA256
+             ``````
+          2. Run ``AgentWorkReceipt-Setup.exe`` (no administrator rights required). Windows SmartScreen may warn on unsigned open-source binaries — choose **More info -> Run anyway** after verifying the SHA-256 hash.
+          3. Tick **OpenCode bridge plugin** during setup (or run **Install OpenCode Plugin** from the Start Menu afterwards) and restart OpenCode.
+
+          Everything runs locally on your PC: no telemetry, cloud service, or network listener.
+          "@
+          $notesFile = Join-Path $env:RUNNER_TEMP "release-notes.md"
+          $notes | Set-Content -Path $notesFile -Encoding utf8
+          gh release create $tag `
+            "installer\AgentWorkReceipt-Setup.exe" `
+            "installer\SHA256SUMS.txt" `
+            --title "Agent Work Receipt $tag" `
+            --notes-file $notesFile `
+            --verify-tag

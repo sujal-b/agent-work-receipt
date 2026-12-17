@@ -2,6 +2,8 @@
 name = "awr-daemon"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
+description = "Local read-only work-receipt observer daemon for Agent Work Receipt"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

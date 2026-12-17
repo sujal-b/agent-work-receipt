@@ -6,7 +6,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const setupExe = path.join(here, "awr-opencode-notch-setup.exe");
+const setupExe = path.join(here, "AgentWorkReceipt-Setup.exe");
 const pipeName = "agent-work-receipt-installer-smoke";
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -113,6 +113,10 @@ function procsUnderInstallDir() {
 }
 function snapshotDir(dir) {
   if (!dir || !existsSync(dir)) return { exists: false, entries: [] };
+  // The live app/OpenCode may legitimately append to these files while the
+  // smoke runs. Compare their presence (creation/deletion is still caught)
+  // but not their size/mtime so a real running session cannot flake the test.
+  const liveFiles = /^(journal\.sqlite(-wal|-shm)?|opencode-spool\.jsonl(\.\d+)?)$/;
   return {
     exists: true,
     entries: readdirSync(dir)
@@ -120,6 +124,7 @@ function snapshotDir(dir) {
       .map((name) => {
         try {
           const st = statSync(path.join(dir, name));
+          if (st.isFile() && liveFiles.test(name)) return `${name}:<live>`;
           return `${name}:${st.size}:${st.mtimeMs}`;
         } catch {
           return `${name}:<stat failed>`;
@@ -203,6 +208,11 @@ function shellEnvFor(logFile, extra = {}) {
   }
   env.AWR_RUST_PIPE_NAME = pipeName;
   env.AWR_SHELL_LOG = logFile;
+  // Even if the shell decides to auto-spawn its sibling daemon, keep every
+  // data path inside the smoke temp dir instead of the real LOCALAPPDATA.
+  env.AWR_RUST_JOURNAL = journalPath;
+  env.AWR_RUST_JOURNAL_BACKEND = "sqlite";
+  env.AWR_OPENCODE_SPOOL = spoolPath;
   for (const [key, value] of Object.entries(extra)) env[key] = value;
   return env;
 }
@@ -276,7 +286,11 @@ try {
   const preProcs = procsUnderInstallDir();
   console.log(`pre-existing procs under future installDir: ${JSON.stringify(preProcs)}`);
 
-  const inst = runWait(setupExe, ["/S", `/D=${installDir}`]);
+  // Silent installs default to the core only; each optional component is
+  // opted in with an explicit switch. /AWR_PLUGIN is deliberately absent: a
+  // silent install must never write into an OpenCode profile without opt-in
+  // (the helper test below covers opt-in with a throwaway USERPROFILE).
+  const inst = runWait(setupExe, ["/S", "/AWR_DESKTOP", "/AWR_STARTUP", `/D=${installDir}`]);
   console.log(`install exit=${inst.status} error=${inst.error}`);
   if (inst.stdout) console.log(`install stdout:\n${inst.stdout}`);
   if (inst.stderr) console.log(`install stderr:\n${inst.stderr}`);
@@ -287,6 +301,7 @@ try {
     "WebView2Loader.dll",
     "awr-daemon.exe",
     "install-opencode-plugin.cmd",
+    "tools/awr-opencode.ps1",
     "plugins/opencode/awr-bridge.js",
     "LICENSE",
     "THIRD_PARTY_NOTICES.md",
@@ -330,6 +345,16 @@ try {
 
   check("HKCU uninstall key created", ps(`Test-Path '${hkcuKey}'`).trim() === "True");
   check("HKCU app key created", ps(`Test-Path '${appKey}'`).trim() === "True");
+  const runValue = ps(
+    `(Get-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -Name 'AgentWorkReceipt' -ErrorAction SilentlyContinue).AgentWorkReceipt`,
+  ).trim();
+  check(
+    "Start with Windows Run value registered",
+    runValue.toLowerCase().includes(shellExe.toLowerCase()),
+    `value=${runValue}`,
+  );
+  const fakePlugin = path.join(fakeProfile, ".config", "opencode", "plugins", "awr-bridge.js");
+  check("silent install did not write the plugin into a profile", !existsSync(fakePlugin));
   check("DisplayName registered", registryValue("DisplayName") === "Agent Work Receipt");
   check("DisplayVersion registered", registryValue("DisplayVersion") === "0.1.0");
   check("Publisher registered", registryValue("Publisher") === "Agent Work Receipt");
@@ -368,18 +393,17 @@ try {
     ).trim() === "1,1",
   );
 
-  // The helper script is what users run to add the bridge after installation.
-  // Point USERPROFILE at a throwaway directory so the real user profile is never
-  // touched, and verify the registry record used by the uninstaller.
-  const helper = runWait("cmd.exe", ["/d", "/c", helperExe], 30000, {
+  // The helper script is what users run to add, check, or remove the bridge
+  // after installation. Point USERPROFILE at a throwaway directory so the real
+  // user profile is never touched, and verify the registry record it writes.
+  const helper = runWait("cmd.exe", ["/d", "/c", helperExe, "install"], 30000, {
     ...process.env,
     USERPROFILE: fakeProfile,
   });
-  console.log(`helper exit=${helper.status} error=${helper.error}`);
+  console.log(`helper install exit=${helper.status} error=${helper.error}`);
   if (helper.stdout) console.log(`helper stdout:\n${helper.stdout}`);
   if (helper.stderr) console.log(`helper stderr:\n${helper.stderr}`);
   check("helper script exit 0", helper.status === 0);
-  const fakePlugin = path.join(fakeProfile, ".config", "opencode", "plugins", "awr-bridge.js");
   check("helper copies plugin to isolated profile", existsSync(fakePlugin), fakePlugin);
   check(
     "helper copy is byte-identical",
@@ -396,6 +420,40 @@ try {
       .toLowerCase() === fakePlugin.toLowerCase(),
     `recorded=${ps(`(Get-ItemProperty -Path '${appKey}' -Name InstalledOpenCodePlugin).InstalledOpenCodePlugin`).trim()}`,
   );
+
+  const helperStatus = runWait("cmd.exe", ["/d", "/c", helperExe, "status"], 30000, {
+    ...process.env,
+    USERPROFILE: fakeProfile,
+  });
+  check("helper status exit 0", helperStatus.status === 0);
+  check(
+    "helper status reports installed and matching",
+    helperStatus.stdout.includes("installed, matches bundled copy") &&
+      helperStatus.stdout.includes("AWR_OPENCODE_PLUGIN=present"),
+    helperStatus.stdout.trim().split(/\r?\n/).slice(-3).join(" | "),
+  );
+
+  const helperRemove = runWait("cmd.exe", ["/d", "/c", helperExe, "remove"], 30000, {
+    ...process.env,
+    USERPROFILE: fakeProfile,
+  });
+  console.log(`helper remove exit=${helperRemove.status}`);
+  check("helper remove exit 0", helperRemove.status === 0);
+  check("helper remove deletes installed plugin copy", !existsSync(fakePlugin));
+  check(
+    "helper remove clears recorded plugin path",
+    ps(
+      `$v = (Get-ItemProperty -Path '${appKey}' -Name InstalledOpenCodePlugin -ErrorAction SilentlyContinue).InstalledOpenCodePlugin; if ($v) { Write-Output $v }`,
+    ).trim() === "",
+  );
+
+  // Re-install so the uninstaller has a recorded plugin path to leave alone.
+  const helperReinstall = runWait("cmd.exe", ["/d", "/c", helperExe, "install"], 30000, {
+    ...process.env,
+    USERPROFILE: fakeProfile,
+  });
+  check("helper reinstall exit 0", helperReinstall.status === 0);
+  check("helper reinstall restores plugin copy", existsSync(fakePlugin));
 
   const daemonEnv = {
     ...process.env,
@@ -534,6 +592,10 @@ try {
   check("desktop shortcut gone", !existsSync(desktopLink));
   check("HKCU uninstall key gone", ps(`Test-Path '${hkcuKey}'`).trim() === "False");
   check("HKCU app key gone", ps(`Test-Path '${appKey}'`).trim() === "False");
+  const runValueAfter = ps(
+    `(Get-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -Name 'AgentWorkReceipt' -ErrorAction SilentlyContinue).AgentWorkReceipt`,
+  ).trim();
+  check("Start with Windows Run value removed", runValueAfter === "", `value=${runValueAfter}`);
   const afterProcs = procsUnderInstallDir();
   console.log(`procs under installDir after uninstall: ${JSON.stringify(afterProcs)}`);
   check("no processes remain after uninstall", afterProcs.length === 0);
@@ -559,6 +621,87 @@ try {
     "real OpenCode plugin untouched",
     JSON.stringify(realPluginAfter) === JSON.stringify(realPluginBefore),
     `path=${realPluginPath}`,
+  );
+
+  // --- setup.ps1 unattended cycle -------------------------------------------
+  // The repo-level one-command setup script drives the same installer with
+  // silent flags. Exercise install (-SkipBuild, no plugin/shortcut/startup/
+  // launch), -Check, and -Uninstall against another throwaway directory.
+  const setupScript = path.resolve(here, "..", "scripts", "setup.ps1");
+  const setupDir = path.join(tmpRoot, "setup-install");
+  // Fresh throwaway profile so the earlier helper test's plugin copy in
+  // fakeProfile cannot mask an unexpected plugin write here.
+  const setupProfile = path.join(tmpRoot, "setup-profile");
+  const runSetup = (args) =>
+    runWait(
+      "powershell.exe",
+      ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", setupScript, ...args],
+      180000,
+      { ...process.env, USERPROFILE: setupProfile },
+    );
+  const setupInstall = runSetup([
+    "-Silent",
+    "-SkipBuild",
+    "-Force",
+    "-NoPlugin",
+    "-NoShortcut",
+    "-NoStartup",
+    "-NoLaunch",
+    "-InstallDir",
+    setupDir,
+  ]);
+  console.log(`setup install exit=${setupInstall.status} error=${setupInstall.error}`);
+  if (setupInstall.stdout) console.log(`setup install stdout:\n${setupInstall.stdout}`);
+  if (setupInstall.stderr) console.log(`setup install stderr:\n${setupInstall.stderr}`);
+  check("setup.ps1 silent install exit 0", setupInstall.status === 0);
+  check("setup.ps1 reports SETUP_RESULT=ok", setupInstall.stdout.includes("SETUP_RESULT=ok"));
+  check(
+    "setup.ps1 installed binaries and helper",
+    [
+      "awr-notch.exe",
+      "awr-daemon.exe",
+      "WebView2Loader.dll",
+      "install-opencode-plugin.cmd",
+      "tools/awr-opencode.ps1",
+    ].every((rel) => existsSync(path.join(setupDir, rel))),
+  );
+  check("setup.ps1 skipped desktop shortcut", !existsSync(desktopLink));
+  check(
+    "setup.ps1 skipped startup registration",
+    ps(
+      `(Get-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -Name 'AgentWorkReceipt' -ErrorAction SilentlyContinue).AgentWorkReceipt`,
+    ).trim() === "",
+  );
+  check(
+    "setup.ps1 skipped plugin with throwaway profile",
+    !existsSync(path.join(setupProfile, ".config", "opencode", "plugins", "awr-bridge.js")),
+  );
+  const setupCheck = runSetup(["-Check", "-Silent", "-InstallDir", setupDir]);
+  check("setup.ps1 -Check exit 0", setupCheck.status === 0, setupCheck.stdout.trim());
+  check("setup.ps1 -Check reports SETUP_CHECK=ok", setupCheck.stdout.includes("SETUP_CHECK=ok"));
+  const setupUninstall = runSetup(["-Uninstall", "-Silent", "-InstallDir", setupDir]);
+  console.log(`setup uninstall exit=${setupUninstall.status}`);
+  check("setup.ps1 -Uninstall exit 0", setupUninstall.status === 0);
+  check(
+    "setup.ps1 -Uninstall reports uninstalled",
+    setupUninstall.stdout.includes("SETUP_RESULT=uninstalled"),
+  );
+  await waitFor(
+    () => !existsSync(setupDir) && !existsSync(startMenuDir),
+    15000,
+    "setup uninstall cleanup",
+  );
+  check("setup.ps1 -Uninstall removed install dir", !existsSync(setupDir));
+  check("setup.ps1 -Uninstall removed start menu dir", !existsSync(startMenuDir));
+  check(
+    "setup.ps1 -Uninstall removed uninstall registry key",
+    ps(`Test-Path '${hkcuKey}'`).trim() === "False",
+  );
+  const realDataFinal = snapshotDir(realDataDir);
+  check(
+    "real LOCALAPPDATA data untouched by setup.ps1 cycle",
+    JSON.stringify(realDataFinal) === JSON.stringify(realDataBefore),
+    `realDataDir=${realDataDir}`,
   );
 } catch (e) {
   exitCode = 1;

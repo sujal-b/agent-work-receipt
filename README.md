@@ -1,38 +1,148 @@
-# Agent Work Receipt — OpenCode Notch
+# OpenCode Notch — Agent Work Receipt
 
 A quiet, local-first **Windows** top-screen notch and work-receipt companion for
-[OpenCode](https://opencode.ai). It shows what your OpenCode sessions are doing,
-whether their checks were actually observed, and what remains unknown — without
-taking over your screen, steering your agent, or sending data anywhere.
+[OpenCode](https://opencode.ai).
 
-**Scope:** the top-screen notch is the only product UI surface
-([Decision 0006](docs/decisions/0006-notch-only-surface.md)). Windows-only.
+It sits unobtrusively at the top edge of your screen so you can see when an
+OpenCode CLI session needs approval, whether tests actually ran or went stale
+after later edits, and expand a structured receipt with git diffs and copyable
+handoff notes — without terminal switching, steering your agent, or sending
+anything off your machine.
+
+**Who this is for:** developers running [OpenCode](https://opencode.ai) CLI
+tasks in the background or across multiple repos who want lightweight
+peripheral awareness and honest, observed check evidence instead of trusting an
+agent's `"Done!"` summary.
+
+**Scope:** the top-screen notch is the sole product UI surface
+([Decision 0006](docs/decisions/0006-notch-only-surface.md)). Windows 10/11
+x64 only.
+
+---
+
+## At a glance
+
+Real unedited captures from the native Direct2D strip and lazy WebView2 receipt
+card:
+
+### Live status strips (native Direct2D, ~12 MiB idle)
+
+| State | Strip |
+|---|---|
+| Working | ![Working strip](docs/assets/strip-working.png) |
+| Blocked on you | ![Needs approval strip](docs/assets/strip-waiting.png) |
+| Check failed | ![Agent-claimed failure strip](docs/assets/strip-failure.png) |
+| Finished | ![Finished strip](docs/assets/strip-finished.png) |
+
+### Expanded receipt cards (lazy WebView2 on click)
+
+| Needs approval (read-only guard) | Agent-claimed check pass |
+|---|---|
+| ![Needs approval receipt card](docs/assets/card-waiting.png) | ![Agent-claimed pass receipt card](docs/assets/card-finished.png) |
+
+| Agent-claimed failure | Stale check after later edit |
+|---|---|
+| ![Agent-claimed failure receipt card](docs/assets/card-failure.png) | ![Stale check receipt card](docs/assets/card-stale.png) |
+
+### First-run onboarding diagnostics
+
+![Empty state diagnostics](docs/assets/card-onboarding.png)
+
+---
 
 ## What it does
 
-- **Top-screen notch strip (native, Direct2D):** a collapsed, always-on-top
-  aperture showing the current status (`Waiting for you`, `Updating`,
-  `Finished`, `Quiet`, `Unknown`), the evidence line (e.g. `Observed pass`,
-  `Agent-claimed pass`, `No check observed`), and queued session count. It
-  stays out of the way and does not steal focus.
-- **Expanded receipt card (lazy WebView2):** one click or keypress expands the
-  notch into a receipt with observed file changes, git diff stats/patches,
-  check provenance and freshness (`Stale` after later edits), todos, recent
-  activity, unknowns, and copyable handoff/resume notes.
+- **Top-screen notch strip (native Direct2D):** a collapsed, always-on-top
+  aperture showing the current status (`Needs approval`, `Input required`,
+  `Working`, `Retrying`, `Compacting`, `Finished`, `Failed`, `Stopped`, `Ready`,
+  `Quiet`, `Unknown`), the evidence readout (`Observed pass`,
+  `Observed failure`, `Agent-claimed pass`, `Agent-claimed failure`, `Stale`,
+  `No check observed`, `Unclear`), and queued session count. Does not steal
+  focus.
+- **Expanded receipt card (lazy WebView2):** one click or keypress opens the
+  receipt with observed file changes, git diff stats/patches, check provenance
+  and freshness (`Stale` after later edits), todos, recent activity, unknowns,
+  and one-click **Copy Resume** / **Receipt** handoff notes. WebView2 unloads
+  automatically after collapse idle so background RAM stays minimal.
+- **Controls right inside the notch:** right-click the strip (or click `•••` in
+  the expanded card) to **Mute pop-up alerts**, **Tuck when idle**, **Tuck to
+  top edge** (for screen shares), toggle **Start with Windows**, install/check
+  the **OpenCode bridge plugin**, or **Quit** cleanly.
 - **Local OpenCode observation (Rust daemon):** tails the redacted OpenCode
   plugin spool, reads OpenCode's local database read-only, corroborates
   workspace changes with read-only `git diff`, and stores receipts in a local
   SQLite journal.
 - **OpenCode bridge plugin:** a dependency-free OpenCode V2 plugin that hooks
-  tool execution and subscribes to events, redacts secrets, and appends
-  bounded records to the local spool. A legacy V1 export is kept for older
-  loaders.
+  tool execution and subscribes to events, redacts secrets, and appends bounded
+  records to the local spool. A legacy V1 export is kept for older loaders.
 - **Honest by construction:** check states are never called `Verified` and
   tasks are never called `Task completed` from observed output alone.
-  Connection loss does not fabricate completion or overwrite `Waiting for you`.
+  Connection loss never fabricates completion or overwrites a waiting state.
 
 All observation is **read-only**: the notch never approves permissions, submits
 forms, edits OpenCode configuration, or writes to OpenCode data.
+
+---
+
+## Install
+
+Complete install, update, flag, and uninstall reference: [INSTALL.md](INSTALL.md).
+
+### Option A: Prebuilt Windows installer (recommended — no build tools needed)
+
+Prebuilt installers are attached to the repository's **Releases** page on GitHub
+(built via [release.yml](.github/workflows/release.yml)). If you cloned this
+repository before a release is published, use
+[Option B](#option-b-one-command-source-setup) below.
+
+1. Download `AgentWorkReceipt-Setup.exe` and `SHA256SUMS.txt` from the latest
+   release.
+2. Verify the SHA-256 checksum (release binaries are not Authenticode-signed by
+   default):
+
+   ```powershell
+   Get-FileHash .\AgentWorkReceipt-Setup.exe -Algorithm SHA256
+   ```
+
+3. Run `AgentWorkReceipt-Setup.exe` (per-user, no administrator rights). If
+   Windows SmartScreen warns on an unsigned open-source binary, choose
+   **More info → Run anyway** after verifying the hash or building from source.
+4. Keep **OpenCode bridge plugin** ticked (or run **Install OpenCode Plugin**
+   from the Start Menu afterwards), then **restart OpenCode**.
+
+### Option B: One-command source setup (for contributors or AI agents)
+
+Requires **Windows 10/11 x64**, **Node.js 24+**, **Rust stable** (`cargo`,
+`rustc`, `rustfmt`, `clippy`), and **NSIS 3.x** (`makensis`).
+
+```powershell
+# Interactive human setup (checks tools, builds, installs, asks about plugin, launches):
+.\setup.cmd
+
+# Check install / plugin / daemon / spool health:
+.\setup.cmd -Check
+
+# Silent uninstall:
+.\setup.cmd -Uninstall
+```
+
+Using an AI coding assistant? See the conservative unattended flow in
+[INSTALL.md](INSTALL.md#unattended-setup-for-ai-agents) (`scripts\setup.ps1 -Silent`).
+
+### Run without installing
+
+```powershell
+npm ci
+node scripts/build.mjs
+.\apps\notch\target\release\awr-notch.exe
+```
+
+The notch auto-spawns the companion daemon built at
+`apps\daemon\target\release\awr-daemon.exe`. For normal use, prefer the
+installer or `.\setup.cmd` so WebView2 loader, Start Menu helpers, and clean
+uninstall are set up.
+
+---
 
 ## Requirements
 
@@ -41,48 +151,10 @@ forms, edits OpenCode configuration, or writes to OpenCode data.
   with Windows 11 and most Windows 10 devices). The native notch strip works
   without it.
 - [OpenCode](https://opencode.ai) for live session data.
-- For building from source: **Node.js 24+** with npm, **Rust stable**
-  (`rustfmt`, `clippy`), and **NSIS 3.x** (`makensis`) for the installer.
+- For building from source: **Node.js 24+**, **Rust stable**, and
+  **NSIS 3.x** (`makensis`).
 
-## Install
-
-Prebuilt installer binaries are not code-signed by default; verify the SHA-256
-printed by the build or build from source.
-
-### Build from source
-
-```powershell
-npm ci
-node scripts/build.mjs                      # builds awr-daemon.exe + awr-notch.exe, stages WebView2Loader.dll
-node installer/build.mjs --skip-build       # builds installer/awr-opencode-notch-setup.exe (needs makensis)
-.\installer\awr-opencode-notch-setup.exe
-```
-
-The installer is per-user (`RequestExecutionLevel user`, no admin rights) and
-installs to `%LOCALAPPDATA%\AgentWorkReceipt` by default. It creates Start Menu
-and Desktop shortcuts directly to `awr-notch.exe`, plus an **Install OpenCode
-Plugin** helper shortcut.
-
-### Install the OpenCode bridge plugin
-
-Choose the optional **OpenCode bridge plugin** component in the installer, or
-run `install-opencode-plugin.cmd` from the install directory (or its Start Menu
-shortcut). Both copy `awr-bridge.js` to
-`%USERPROFILE%\.config\opencode\plugins\awr-bridge.js` and record that path for
-the uninstaller. Restart OpenCode afterwards.
-
-To install manually, copy `plugins/opencode/awr-bridge.js` to that location.
-
-### Run without installing
-
-```powershell
-node scripts/build.mjs
-.\apps\notch\target\release\awr-notch.exe
-```
-
-The notch auto-spawns the sibling `awr-daemon.exe`. For normal use, prefer the
-installer so the WebView2 loader and profile locations are set up beside the
-executables.
+---
 
 ## Data, privacy, and uninstall
 
@@ -93,6 +165,7 @@ network listener, or update checker.
 |---|---|
 | `%LOCALAPPDATA%\AgentWorkReceipt\journal.sqlite` (+ `-wal`, `-shm`) | Durable receipt journal written by the daemon |
 | `%LOCALAPPDATA%\AgentWorkReceipt\opencode-spool.jsonl` | Redacted spool written by the OpenCode bridge (rotates at 16 MiB) |
+| `%LOCALAPPDATA%\AgentWorkReceipt\notch-prefs.json` | Notch preferences (`mute_peeks`, `tuck_when_idle`, `tucked_manual`), written only when toggled |
 | `%USERPROFILE%\.config\opencode\plugins\awr-bridge.js` | Plugin copy, only if you chose to install it |
 | `<install dir>\webview2-profile\` | Persistent WebView2 profile created the first time the expanded card opens |
 
@@ -100,30 +173,35 @@ network listener, or update checker.
   before journaling. Output tails, commands, titles, diffs, and payloads are
   bounded. Redaction is best-effort — do not treat it as the only protection
   for secrets in agent context.
-- **Uninstall** stops processes under the install directory, removes the
-  installed plugin copy only if the installer recorded installing it *and* the
-  file is still byte-identical to the bundled copy, removes the WebView2
-  profile, and deletes known receipt data files inside the install directory.
-  With the default install directory this cleans up local receipt data. If you
-  installed to a custom directory, uninstall does **not** touch
+- **Uninstall** (`.\setup.cmd -Uninstall`, **Settings → Apps**, or Start Menu)
+  stops processes under the install directory, removes the installed plugin copy
+  only if the installer recorded installing it *and* the file is still
+  byte-identical to the bundled copy, removes the WebView2 profile and startup
+  entry, and deletes known receipt data files inside the install directory. If
+  you installed to a custom directory, uninstall does **not** touch
   `%LOCALAPPDATA%\AgentWorkReceipt`.
 - See [SECURITY.md](SECURITY.md) for the full security model and reporting
   process, and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for environment
   overrides and internals.
 
+---
+
 ## Repository layout
 
 | Path | Contents |
 |---|---|
-| `apps/notch/` | Rust notch shell (`src/native_notch.rs`, `src/main.rs`), `notch.html`, `shim.js`, and smoke/measurement harnesses |
+| `apps/notch/` | Rust notch shell (`src/native_notch.rs`, `src/main.rs`), `notch.html`, `shim.js`, and smoke/visual harnesses |
 | `apps/daemon/` | Rust daemon (`src/main.rs`, `adapters.rs`, `watcher.rs`), SQLite journal, named-pipe IPC, OpenCode DB/spool ingestion, git corroboration, redaction |
 | `plugins/opencode/` | OpenCode bridge plugin (`awr-bridge.js`) |
 | `packages/` | TypeScript contracts (`contracts`), domain reducer (`domain`), OpenCode REST/SSE adapter (`opencode-adapter`), reference storage (`storage`) |
 | `fixtures/opencode/v2.5.1/` | Sanitized OpenCode REST/SSE capture fixtures used by tests |
 | `tests/security/` | Bridge redaction/burst/lifecycle and Rust daemon stress tests (`opencode-stress.test.ts`) |
 | `installer/` | NSIS script (`installer.nsi`), build script, end-to-end installer smoke test |
-| `scripts/` | Release build orchestrator (`build.mjs`) |
-| `docs/` | Architecture, ADR 0006, notch design/quality docs, OpenCode compatibility notes |
+| `scripts/` | Release build orchestrator (`build.mjs`) and one-command setup (`setup.ps1`) |
+| `tools/` | OpenCode bridge plugin install/status/remove helper (`awr-opencode.ps1`) |
+| `docs/` | Architecture, ADR 0006, notch design/quality docs, OpenCode compatibility notes, real UI captures (`docs/assets/`) |
+
+---
 
 ## Development and verification
 
@@ -154,10 +232,15 @@ node apps/notch/smoke-single-instance.mjs
 
 Some GUI smoke tests require an interactive Windows desktop and WebView2
 Runtime; see [CONTRIBUTING.md](CONTRIBUTING.md) for test data-safety rules and
-conventions. CI runs on Windows (`.github/workflows/ci.yml`).
+conventions. CI runs on Windows ([ci.yml](.github/workflows/ci.yml)) and
+tagged releases build via [release.yml](.github/workflows/release.yml).
+
+---
 
 ## Documentation
 
+- [Install & uninstall guide](INSTALL.md) — prebuilt installer, `setup.cmd`,
+  AI-agent unattended flags, plugin helper, troubleshooting
 - [Architecture](docs/ARCHITECTURE.md) — components, data flow, storage,
   environment overrides, copy rules
 - [Decision 0006: Notch-only surface](docs/decisions/0006-notch-only-surface.md)
@@ -168,6 +251,8 @@ conventions. CI runs on Windows (`.github/workflows/ci.yml`).
   self-assessment protocol
 - [Security policy](SECURITY.md), [Contributing](CONTRIBUTING.md),
   [Code of Conduct](CODE_OF_CONDUCT.md)
+
+---
 
 ## Known limitations
 
@@ -181,6 +266,8 @@ conventions. CI runs on Windows (`.github/workflows/ci.yml`).
   register.
 - Accessibility and motion have DOM/ARIA and native-timer evidence, but no
   screen-reader pass or 120 fps frame trace has been recorded.
+
+---
 
 ## License
 

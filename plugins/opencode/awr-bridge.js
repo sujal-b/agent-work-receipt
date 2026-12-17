@@ -379,7 +379,8 @@ const createBridge = (ctx = {}) => {
     const isError = t.status === "error" || Boolean(t.error)
     const rawError = t.error ? String(t.error?.message || t.error) : ""
     const metadata = t.result?.metadata || t.metadata || {}
-    const exit = tool === "bash" ? (metadata.exit ?? (isError ? 1 : 0)) : (metadata.exit ?? null)
+    const rawExit = metadata.exit ?? metadata.exitCode
+    const exit = tool === "bash" ? (rawExit ?? (isError ? 1 : 0)) : (rawExit ?? null)
     const outText = extractText(t.result) || rawError
     const safeOut = redactSecrets(outText)
     const todos = tool === "todowrite" ? sanitizeTodos(args.todos || metadata.todos) : null

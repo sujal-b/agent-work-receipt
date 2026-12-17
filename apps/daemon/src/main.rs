@@ -423,16 +423,36 @@ pub(crate) fn redact_secrets_str(input: &str) -> String {
 fn apply_opencode_meta_to_summary(s: &mut SessionSummaryDto) {
     if let Ok(map) = opencode_meta_map().lock() {
         if let Some(m) = map.get(&s.session_id) {
-            s.model_label = m.model_label.clone();
-            s.waiting_kind = m.waiting_kind.clone();
-            s.waiting_detail = m.waiting_detail.clone();
-            s.sub_state = m.sub_state.clone();
-            s.parent_session_id = m.parent_session_id.clone();
-            s.latest_prompt = m.latest_prompt.clone();
-            s.current_action_label = m.current_action_label.clone();
-            s.current_action_detail = m.current_action_detail.clone();
-            s.turn_started_at = m.turn_started_at.clone();
-            s.context_tokens = m.context_tokens;
+            if m.model_label.is_some() {
+                s.model_label = m.model_label.clone();
+            }
+            if m.waiting_kind.is_some() {
+                s.waiting_kind = m.waiting_kind.clone();
+            }
+            if m.waiting_detail.is_some() {
+                s.waiting_detail = m.waiting_detail.clone();
+            }
+            if m.sub_state.is_some() {
+                s.sub_state = m.sub_state.clone();
+            }
+            if m.parent_session_id.is_some() {
+                s.parent_session_id = m.parent_session_id.clone();
+            }
+            if m.latest_prompt.is_some() {
+                s.latest_prompt = m.latest_prompt.clone();
+            }
+            if m.current_action_label.is_some() {
+                s.current_action_label = m.current_action_label.clone();
+            }
+            if m.current_action_detail.is_some() {
+                s.current_action_detail = m.current_action_detail.clone();
+            }
+            if m.turn_started_at.is_some() {
+                s.turn_started_at = m.turn_started_at.clone();
+            }
+            if m.context_tokens.is_some() {
+                s.context_tokens = m.context_tokens;
+            }
             if let Some(todos) = &m.todos {
                 if !todos.is_empty() {
                     let done = todos.iter().filter(|t| t.status == "completed").count();
@@ -450,20 +470,48 @@ fn apply_opencode_meta_to_summary(s: &mut SessionSummaryDto) {
 fn apply_opencode_meta_to_receipt(d: &mut ReceiptDto) {
     if let Ok(map) = opencode_meta_map().lock() {
         if let Some(m) = map.get(&d.session_id) {
-            d.model_label = m.model_label.clone();
-            d.waiting_kind = m.waiting_kind.clone();
-            d.waiting_detail = m.waiting_detail.clone();
-            d.failure_summary = m.failure_summary.clone();
-            d.sub_state = m.sub_state.clone();
-            d.parent_session_id = m.parent_session_id.clone();
-            d.latest_prompt = m.latest_prompt.clone();
-            d.current_action_label = m.current_action_label.clone();
-            d.current_action_detail = m.current_action_detail.clone();
-            d.live_output_tail = m.live_output_tail.clone();
-            d.todos = m.todos.clone();
-            d.context_tokens = m.context_tokens;
-            d.agent_says = m.agent_says.clone();
-            d.turn_started_at = m.turn_started_at.clone();
+            if m.model_label.is_some() {
+                d.model_label = m.model_label.clone();
+            }
+            if m.waiting_kind.is_some() {
+                d.waiting_kind = m.waiting_kind.clone();
+            }
+            if m.waiting_detail.is_some() {
+                d.waiting_detail = m.waiting_detail.clone();
+            }
+            if m.failure_summary.is_some() {
+                d.failure_summary = m.failure_summary.clone();
+            }
+            if m.sub_state.is_some() {
+                d.sub_state = m.sub_state.clone();
+            }
+            if m.parent_session_id.is_some() {
+                d.parent_session_id = m.parent_session_id.clone();
+            }
+            if m.latest_prompt.is_some() {
+                d.latest_prompt = m.latest_prompt.clone();
+            }
+            if m.current_action_label.is_some() {
+                d.current_action_label = m.current_action_label.clone();
+            }
+            if m.current_action_detail.is_some() {
+                d.current_action_detail = m.current_action_detail.clone();
+            }
+            if m.live_output_tail.is_some() {
+                d.live_output_tail = m.live_output_tail.clone();
+            }
+            if m.todos.is_some() {
+                d.todos = m.todos.clone();
+            }
+            if m.context_tokens.is_some() {
+                d.context_tokens = m.context_tokens;
+            }
+            if m.agent_says.is_some() {
+                d.agent_says = m.agent_says.clone();
+            }
+            if m.turn_started_at.is_some() {
+                d.turn_started_at = m.turn_started_at.clone();
+            }
             if !m.recent_activities.is_empty() {
                 d.recent_activities = Some(m.recent_activities.clone());
             }
@@ -952,6 +1000,72 @@ struct ReceiptProjection {
     last_observed_at: Option<String>,
     health: String,
     rules_applied: Vec<String>,
+    #[serde(default)]
+    sub_state: Option<String>,
+    #[serde(default)]
+    failure_summary: Option<String>,
+    #[serde(default)]
+    waiting_kind: Option<String>,
+    #[serde(default)]
+    waiting_detail: Option<String>,
+}
+
+fn derive_persisted_hints(
+    sorted: &[EventEnvelope],
+) -> (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+) {
+    let latest_lc = sorted.iter().rev().find(|e| {
+        matches!(
+            e.event_type.as_str(),
+            "session.started"
+                | "session.activity_observed"
+                | "session.waiting_reported"
+                | "session.finished_reported"
+        )
+    });
+    let Some(ev) = latest_lc else {
+        return (None, None, None, None);
+    };
+    let Some(p) = payload_obj(ev) else {
+        return (None, None, None, None);
+    };
+    match ev.event_type.as_str() {
+        "session.finished_reported" => {
+            if p.get("failed").and_then(Value::as_bool) == Some(true) {
+                let err = p
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(redact_secrets_str);
+                (Some("failed".to_string()), err, None, None)
+            } else if p.get("outcome").and_then(Value::as_str) == Some("interrupted") {
+                (Some("interrupted".to_string()), None, None, None)
+            } else {
+                (None, None, None, None)
+            }
+        }
+        "session.waiting_reported" => {
+            let wk = p
+                .get("kind")
+                .or_else(|| p.get("waiting_kind"))
+                .and_then(Value::as_str)
+                .map(|s| s.to_string())
+                .or_else(|| Some("permission".to_string()));
+            let wd = p
+                .get("action")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(redact_secrets_str);
+            (None, None, wk, wd)
+        }
+        _ => (None, None, None, None),
+    }
 }
 
 fn payload_obj(ev: &EventEnvelope) -> Option<&serde_json::Map<String, Value>> {
@@ -1296,6 +1410,7 @@ fn project_receipt(
         rules_applied.push("RULE-TRUNC-1".to_string());
     }
 
+    let (sub_state, failure_summary, waiting_kind, waiting_detail) = derive_persisted_hints(events);
     ReceiptProjection {
         session_id,
         revision,
@@ -1308,6 +1423,10 @@ fn project_receipt(
         last_observed_at,
         health,
         rules_applied,
+        sub_state,
+        failure_summary,
+        waiting_kind,
+        waiting_detail,
     }
 }
 
@@ -1344,10 +1463,10 @@ fn projection_to_dto(p: &ReceiptProjection) -> ReceiptDto {
         git_branch: None,
         diff_stat: None,
         model_label: None,
-        waiting_kind: None,
-        waiting_detail: None,
-        failure_summary: None,
-        sub_state: None,
+        waiting_kind: p.waiting_kind.clone(),
+        waiting_detail: p.waiting_detail.clone(),
+        failure_summary: p.failure_summary.clone(),
+        sub_state: p.sub_state.clone(),
         parent_session_id: None,
         recent_activities: None,
         latest_prompt: None,
@@ -2926,9 +3045,9 @@ fn derive_summaries(all: &[EventEnvelope]) -> Vec<SessionSummaryDto> {
             diff_deleted: None,
             diff_files: None,
             model_label: None,
-            waiting_kind: None,
-            waiting_detail: None,
-            sub_state: None,
+            waiting_kind: proj.waiting_kind,
+            waiting_detail: proj.waiting_detail,
+            sub_state: proj.sub_state,
             parent_session_id: None,
             latest_prompt: None,
             current_action_label: None,

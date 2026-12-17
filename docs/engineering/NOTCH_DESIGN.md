@@ -1,7 +1,7 @@
 # Notch design — the aperture
 
 **Surface:** Agent Work Receipt notch strip and its receipt card (top-center, borderless,
-always-on-top, 560 × 44 logical collapsed).
+always-on-top, 540 × 38 max collapsed strip; expands up to 540 × 480).
 **Status:** design v3, self-scored below; no award or recognition is claimed. Every score in
 this file is the designer's judgment against the owner's rubric, not a measurement of taste.
 
@@ -19,7 +19,7 @@ left to right in one pass.
 
 Everything else is quiet: warm graphite, two text greys, hairlines instead of boxes, no
 gradients, no glow, no icons. Colour appears only on the lamp and always beside its exact
-word (`Waiting for you`, `Updating`, `Finished`, `Quiet`, `Unknown`), so no state is ever
+word (`Needs approval`, `Input required`, `Working`, `Finished`, `Ready`, `Unknown`), so no state is ever
 carried by hue alone. This is the register of a bench instrument, not a dashboard: the surface
 is nearly silent and the one thing that can move is the lamp.
 
@@ -69,14 +69,14 @@ the references.
 | `--graphite` | `#171614` | The aperture interior. Warm (yellow-leaning) graphite, not blue-black, so it reads as anodised metal rather than a generic dark UI. |
 | `--chalk` | `#F1ECE3` | Primary text, the "live" lamp, 1 px lit edges. Warm off-white. |
 | `--ash` | `#B7B1A7` | Secondary text: identifiers, timestamps, evidence, empty copy. |
-| `--brass` | `#D9A566` | The one accent. `Waiting for you` (a human is needed) and the focus ring. Never decorative. |
+| `--brass` | `#D9A566` | The one accent. `Needs approval` (a human is needed) and the focus ring. Never decorative. |
 | `--sage` | `#8FB39A` | `Finished` and `Source healthy`. |
 | `--clay` | `#C79179` | `Unknown`, `Stale`, `Unclear`. Attention without alarm — never red. |
 
 Derived (not new hues): `--tint` = graphite at 86 % (page glass) / 62 % (native acrylic),
 `--hair` = chalk at 10 %, `--hair-strong` = chalk at 16 %, `--hair-soft` = chalk at 6 %,
 `--lamp-idle` = ash at 45 %. Semantic hue budget: brass (one), sage, clay, plus chalk/ash.
-No fourth hue is introduced; `Updating` is a chalk lamp, not a blue one.
+No fourth hue is introduced; `Working` is a chalk lamp, not a blue one.
 
 ### Type
 
@@ -84,7 +84,7 @@ Two faces, both vendored offline (Geist Sans / Geist Mono, OFL-1.1):
 
 | Role | Face | Size / weight / tracking | Used for |
 |---|---|---|---|
-| Readout | Geist Sans | 13 px / 520 / −0.006em | Status word (`Waiting for you`), the only line that carries weight |
+| Readout | Geist Sans | 13 px / 520 / −0.006em | Status word (`Needs approval`), the only line that carries weight |
 | Fact | Geist Sans | 12 px / 450 / 0 | Evidence strings, body copy, card rows |
 | Label | Geist Sans | 11 px / 500 / 0.01em | Sentence-case micro-headings (`Changed paths`), counts |
 | Identity | Geist Mono | 12 px / 430 / 0.01em, `tabular-nums` | Session short id, timestamp |
@@ -128,7 +128,7 @@ curve, `sine.inOut`, used only by the lamp breathe.
 | `--dur-detail` | 200 ms | Detail items, 18 ms stagger, 6 items max before the rest land together |
 | `--dur-open` | 240 ms | Shape growth (detail height) |
 | `--dur-close` | 180 ms | Shape close; content leaves first (100 ms) |
-| pulse | 2 s, yoyo | Lamp opacity 1 → .35, only `Waiting`/`Updating`, never under reduced motion |
+| pulse | 2 s, yoyo | Lamp opacity 1 → .35, only `Needs approval` / `Input required` / `Retrying`, never under reduced motion |
 
 No `ease-in`. No layout animation except the single detail height (a real resize is the honest
 way to grow a notch; a scale would squash the text). Everything else is opacity/transform/paint.
@@ -147,7 +147,7 @@ stagger, no hover/press transition; states land instantly. The page posts
 Collapsed, left → right, target read under 200 ms:
 
 ```
-▏[lamp] Waiting for you   8f3a2c1b        14:32  Observed pass  Stale  2 unknown  +2  ⌄ ▕
+▏[lamp] Needs approval   8f3a2c1b        14:32  Observed pass  Stale  2 unknown  +2  ⌄ ▕
    ↑ live/blocked          ↑ identity      ↑ last seen      ↑ evidence  ↑ freshness  ↑ other sessions
 ```
 
@@ -196,14 +196,16 @@ header and footer pinned.
 | State | Strip | Card |
 |---|---|---|
 | First paint | Skeleton bars, 1.6 s opacity breathe, lamp unlit | Empty height; never a blank rectangle |
-| `Waiting for you` | brass lamp + static ring, opacity pulse | Evidence, checks, unknowns, source |
-| `Updating` | chalk lamp + ring, pulse | Same |
-| `Finished` | sage lamp, solid, no pulse | Same |
-| `Quiet` | ash hollow ring | Same |
+| `Needs approval` | brass lamp + ring, opacity pulse | Evidence, checks, unknowns, source |
+| `Input required` | brass lamp + ring, opacity pulse (form / question prompt) | Same |
+| `Working` (or live action verb) | live chalk lamp + ring | Same |
+| `Retrying` / `Compacting` | brass pulse / loading lamp | Same |
+| `Finished` | sage lamp, solid, no pulse (`Failed` / `Stopped` for sub-states) | Same |
+| `Ready` / `Quiet` | ash hollow ring | Same |
 | `Unknown` | clay hollow ring, word `Unknown` | Same, unknowns visible |
-| Daemon unreachable | ash ring with a cut, word `daemon unreachable`, **no** pulse and **no** red; card explains: "The local daemon isn't responding. Retrying every 2 seconds." | |
-| No sessions | `No sessions yet`, ash hollow ring, no pulse | "Sessions appear here once the daemon observes one." |
-| Receipt null | Strip still reports the session | "No receipt yet for this session." |
+| Daemon unreachable | ash ring with a cut, word `Daemon unreachable`, **no** pulse and **no** red; card explains: "Waiting for pipe · auto-retry" | |
+| No sessions | `No sessions` (native strip) / `No sessions yet` (card), ash hollow ring, no pulse | "Start an OpenCode session and the notch will pick it up." plus the first-time plugin hint |
+| Receipt null | Strip still reports the session | "Receipt pending" / "Observed · awaiting projection" |
 | Many unknowns / long paths | Readout elides by rule | Card body scrolls; footer keeps counts |
 | Hover / focus / pressed | Paint-only hover; 2 px brass focus ring inset 2 px (the strip is flush with the screen edge, so an outward ring would be clipped — documented deviation from "offset 2"); 1 px press darkening | |
 
@@ -278,7 +280,7 @@ Final evidence renders (2×): `%TEMP%\opencode\awr-notch-proof\` — `v4-waiting
 `v4-multi-560.png`, `v2-waiting-expanded.png`, `v1-many-expanded.png`,
 `v5-context-fullpage.png`, plus real-shell captures `real-collapsed.png` /
 `real-expanded.png` (§8). Falsifier (§1): **passed on the real desktop** — the collapsed
-strip alone shows which session waits (`Waiting for you`, brass lamp), its identity, and
+strip alone shows which session waits (`Needs approval`, brass lamp), its identity, and
 that no check was observed (`No check observed`), with 2 unknowns and `+8` queue chip.
 
 ### Coordinator scorecard (craft judgment; evidence per axis)
@@ -349,7 +351,7 @@ one morph away.
   failed-spawn run; not reproduced in 3 subsequent launches — the ladder falls back safely
   either way, and the page only drops its backdrop-filter when the native rung reports.
 - **Real-desktop acceptance captures** (`%TEMP%\opencode\awr-notch-proof\real-*.png`):
-  collapsed `Waiting for you · parity-w · 1 Jan · No check observed · 2 unknowns · +8` on one
+  collapsed `Needs approval · parity-w · 1 Jan · No check observed · 2 unknowns · +8` (early pre-v9 capture) on one
   line at 560 px, no wrap/clip; expanded card with honest empties, unknowns, `Source
   unavailable`, footer `Last observed 1 Jan`. (A native title-tooltip is visible in the
   expanded capture because the cursor rested on the stamp — OS behavior, transient.)
@@ -380,7 +382,7 @@ signal the user can act on in under a second; anything else is expanded-card con
 - **Words match actions (v9):** an agent-claimed check is never labelled "Observed" —
   evidence reads `Agent-claimed pass/failure` (ash + dotted underline); observed checks
   keep `Observed pass/failure`; no checks reads `No check observed`. Lifecycle words stay
-  the frozen F0 set (`Waiting for you / Updating / Finished / Quiet / Unknown`).
+  the shipped status set (`Needs approval / Input required / Working / Finished / Ready / Unknown`), with `Ready` replacing the earlier draft's `Quiet` for idle sessions (`Quiet` remains for stalled-active and archive-only states).
 - **Indicator rebuilt properly (v10):** one SVG system — solid core dot; *working* =
   rotating dashed ring; *waiting* = emitting ring + breathing dot (opacity only);
   *finished* = draw-in check. No halo stacks, no scale pulses, no GSAP restart on poll
@@ -453,12 +455,14 @@ OpenCode `2.5.1` capture + `2.6.0` runtime contract
    aperture (`native_notch.rs`) + opaque WebView2 expanded card (`notch.html`) over the
    Rust named-pipe daemon. Keep the domain reducer and OpenCode adapter platform-independent.
 2. **Product boundary — Read-only (T3 preserved):** The notch observes and surfaces
-   `Waiting for you` (permission prompt) and `Input required` (structured `form.created`),
+   `Needs approval` (permission prompt) and `Input required` (structured `form.created` / questions),
    with `Open` / `Open OpenCode` as the action. **No** `Allow`, `Deny`, persistent policy,
    or form-reply mutations are issued from the notch.
-3. **Copy & truth (F0 preserved):** Retain `Waiting for you`, `Updating`, `Finished`, `Quiet`,
-   `Unknown`, `Observed pass`, `Observed failure`, `Stale`, `No check observed`, and
-   `Unclear`. Never emit `Verified` or `Task completed`.
+3. **Copy & truth (F0 preserved):** Shipped status words are `Needs approval`,
+   `Input required`, `Working`, `Retrying`, `Compacting`, `Finished`, `Failed`, `Stopped`,
+   `Ready`, `Quiet`, and `Unknown`; evidence and freshness words are `Observed pass`,
+   `Observed failure`, `Stale`, `No check observed`, and `Unclear`. Never emit `Verified`
+   or `Task completed`.
 
 ### Architecture & state contract
 

@@ -3,6 +3,7 @@ Unicode True
 !include "MUI2.nsh"
 !include "LogicLib.nsh"
 !include "FileFunc.nsh"
+!include "Sections.nsh"
 
 !define APP_NAME "Agent Work Receipt"
 !define APP_PUBLISHER "Agent Work Receipt"
@@ -12,7 +13,7 @@ Unicode True
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\AgentWorkReceipt"
 
 Name "${APP_NAME}"
-OutFile "awr-opencode-notch-setup.exe"
+OutFile "AgentWorkReceipt-Setup.exe"
 InstallDir "$LOCALAPPDATA\AgentWorkReceipt"
 InstallDirRegKey HKCU "${APP_REG_KEY}" "InstallDir"
 RequestExecutionLevel user
@@ -32,6 +33,11 @@ VIAddVersionKey /LANG=1033 "ProductVersion" "${APP_VERSION}"
 VIAddVersionKey /LANG=1033 "LegalCopyright" "MIT License"
 
 !define MUI_ABORTWARNING
+!define MUI_WELCOMEPAGE_TITLE "Agent Work Receipt"
+!define MUI_WELCOMEPAGE_TEXT "A quiet notch for OpenCode on Windows.$\r$\n$\r$\nIt shows what your sessions are doing, what was observed, and what still needs you - without taking over your screen. Everything stays on this PC: no account, telemetry, or cloud service.$\r$\n$\r$\nSetup installs for the current user only (no administrator rights)."
+!define MUI_FINISHPAGE_RUN "$INSTDIR\awr-notch.exe"
+!define MUI_FINISHPAGE_RUN_TEXT "Launch Agent Work Receipt now"
+!define MUI_FINISHPAGE_TEXT "Agent Work Receipt is installed. Click the notch at the top of your screen to open the receipt.$\r$\n$\r$\nIf you installed the OpenCode bridge plugin, restart OpenCode and start a session. You can add, check, or remove the plugin later from the Start Menu folder.$\r$\n$\r$\nEverything stays on this PC: no account, telemetry, or cloud service."
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_COMPONENTS
 !insertmacro MUI_PAGE_DIRECTORY
@@ -42,37 +48,6 @@ VIAddVersionKey /LANG=1033 "LegalCopyright" "MIT License"
 !insertmacro MUI_UNPAGE_INSTFILES
 
 !insertmacro MUI_LANGUAGE "English"
-
-Function .onInit
-  SetShellVarContext current
-  ; WebView2 Runtime detection is informational only: the native notch pill
-  ; runs without WebView2, while the expanded receipt card needs the runtime.
-  StrCpy $R0 ""
-  ReadRegStr $R0 HKLM "SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" "pv"
-  ${If} $R0 == "0.0.0.0"
-    StrCpy $R0 ""
-  ${EndIf}
-  ${If} $R0 == ""
-    ReadRegStr $R0 HKLM "SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" "pv"
-    ${If} $R0 == "0.0.0.0"
-      StrCpy $R0 ""
-    ${EndIf}
-  ${EndIf}
-  ${If} $R0 == ""
-    ReadRegStr $R0 HKCU "Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" "pv"
-    ${If} $R0 == "0.0.0.0"
-      StrCpy $R0 ""
-    ${EndIf}
-  ${EndIf}
-  ${If} $R0 == ""
-    DetailPrint "WebView2 Runtime not detected (detect-only): expanded receipt card needs Microsoft Edge WebView2 Evergreen Runtime; native notch pill still works."
-    ${IfNot} ${Silent}
-      MessageBox MB_ICONEXCLAMATION|MB_OK "Microsoft Edge WebView2 Runtime was not detected.$\r$\n$\r$\nThe native notch pill will work, but the expanded receipt card requires Microsoft Edge WebView2 Runtime (included with Windows 11 and most Windows 10 devices)."
-    ${EndIf}
-  ${Else}
-    DetailPrint "WebView2 Runtime detected (pv=$R0)."
-  ${EndIf}
-FunctionEnd
 
 Function StopInstalledProcesses
   ; Close running notch windows gracefully first (WM_CLOSE).
@@ -135,20 +110,20 @@ Section "Agent Work Receipt core" SecMain
 
   SetOutPath "$INSTDIR\plugins\opencode"
   File "..\plugins\opencode\awr-bridge.js"
+  SetOutPath "$INSTDIR\tools"
+  File "..\tools\awr-opencode.ps1"
   SetOutPath "$INSTDIR"
 
-  ; Helper for adding the OpenCode bridge plugin after install (or without the
-  ; optional component below).
+  ; Helper for adding, checking, or removing the OpenCode bridge plugin after
+  ; install (or without the optional component below).
   FileOpen $0 "$INSTDIR\install-opencode-plugin.cmd" w
   FileWrite $0 "@echo off$\r$\n"
   FileWrite $0 "setlocal$\r$\n"
-  FileWrite $0 'set "DST_DIR=%USERPROFILE%\.config\opencode\plugins"$\r$\n'
-  FileWrite $0 'if not exist "%DST_DIR%" mkdir "%DST_DIR%"$\r$\n'
-  FileWrite $0 'copy /Y "%~dp0plugins\opencode\awr-bridge.js" "%DST_DIR%\awr-bridge.js" >nul$\r$\n'
-  FileWrite $0 'if errorlevel 1 (echo Failed to install OpenCode bridge plugin to "%DST_DIR%\awr-bridge.js" & exit /b 1)$\r$\n'
-  FileWrite $0 'reg add "HKCU\Software\AgentWorkReceipt" /v InstalledOpenCodePlugin /t REG_SZ /d "%DST_DIR%\awr-bridge.js" /f >nul$\r$\n'
-  FileWrite $0 'echo Installed OpenCode bridge plugin to "%DST_DIR%\awr-bridge.js"$\r$\n'
-  FileWrite $0 "echo Restart OpenCode to load the plugin.$\r$\n"
+  FileWrite $0 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0tools\awr-opencode.ps1" %*$\r$\n'
+  FileWrite $0 'set "RC=%ERRORLEVEL%"$\r$\n'
+  FileWrite $0 'if not "%RC%"=="0" (echo.& echo OpenCode bridge plugin setup failed.)$\r$\n'
+  FileWrite $0 'if "%~1"=="" pause$\r$\n'
+  FileWrite $0 'exit /b %RC%$\r$\n'
   FileClose $0
 
   WriteUninstaller "$INSTDIR\uninstall.exe"
@@ -170,21 +145,116 @@ Section "Agent Work Receipt core" SecMain
   CreateShortcut "$SMPROGRAMS\AgentWorkReceipt\Agent Work Receipt.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\${APP_EXE}" 0
   CreateShortcut "$SMPROGRAMS\AgentWorkReceipt\Install OpenCode Plugin.lnk" "$INSTDIR\install-opencode-plugin.cmd"
   CreateShortcut "$SMPROGRAMS\AgentWorkReceipt\Uninstall Agent Work Receipt.lnk" "$INSTDIR\uninstall.exe"
-  CreateShortCut "$DESKTOP\Agent Work Receipt.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\${APP_EXE}" 0
 
   DetailPrint "Installed ${APP_NAME} ${APP_VERSION} to $INSTDIR"
 SectionEnd
 
-Section /o "OpenCode bridge plugin" SecOpenCode
-  CreateDirectory "$PROFILE\.config\opencode\plugins"
-  CopyFiles /SILENT "$INSTDIR\plugins\opencode\awr-bridge.js" "$PROFILE\.config\opencode\plugins\awr-bridge.js"
-  WriteRegStr HKCU "${APP_REG_KEY}" "InstalledOpenCodePlugin" "$PROFILE\.config\opencode\plugins\awr-bridge.js"
-  DetailPrint "Installed OpenCode bridge plugin to $PROFILE\.config\opencode\plugins\awr-bridge.js"
+Section /o "Desktop shortcut" SecDesktop
+  SetShellVarContext current
+  CreateShortCut "$DESKTOP\Agent Work Receipt.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\${APP_EXE}" 0
 SectionEnd
 
+Section /o "OpenCode bridge plugin" SecOpenCode
+  ; Copies the plugin into the user's OpenCode config and records that path for
+  ; the uninstaller. The helper backs up any differing existing file.
+  nsExec::ExecToStack 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$INSTDIR\tools\awr-opencode.ps1" install -Quiet'
+  Pop $0
+  Pop $1
+  ${If} $0 != 0
+    DetailPrint "OpenCode bridge plugin was not installed: $1"
+  ${Else}
+    DetailPrint "Installed OpenCode bridge plugin to $PROFILE\.config\opencode\plugins\awr-bridge.js"
+  ${EndIf}
+SectionEnd
+
+Section /o "Start with Windows" SecStartup
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "AgentWorkReceipt" '"$INSTDIR\${APP_EXE}"'
+  DetailPrint "Agent Work Receipt will start when you sign in."
+SectionEnd
+
+Function .onInit
+  SetShellVarContext current
+
+  ; Optional components are selected for interactive users (with the plugin
+  ; only pre-ticked when an OpenCode config already exists). Unattended
+  ; installs start with the core only; scripts opt in with /AWR_DESKTOP,
+  ; /AWR_PLUGIN, and /AWR_STARTUP before the final /D= argument.
+  ${GetParameters} $R0
+  StrCpy $R2 "0"
+  StrCpy $R3 "0"
+  StrCpy $R4 "0"
+  ClearErrors
+  ${GetOptions} $R0 "/AWR_PLUGIN" $R1
+  ${IfNot} ${Errors}
+    StrCpy $R2 "1"
+  ${EndIf}
+  ClearErrors
+  ${GetOptions} $R0 "/AWR_DESKTOP" $R1
+  ${IfNot} ${Errors}
+    StrCpy $R3 "1"
+  ${EndIf}
+  ClearErrors
+  ${GetOptions} $R0 "/AWR_STARTUP" $R1
+  ${IfNot} ${Errors}
+    StrCpy $R4 "1"
+  ${EndIf}
+
+  ${IfNot} ${Silent}
+    !insertmacro SelectSection ${SecDesktop}
+    !insertmacro SelectSection ${SecStartup}
+  ${EndIf}
+  ${If} $R3 == "1"
+    !insertmacro SelectSection ${SecDesktop}
+  ${EndIf}
+  ${If} $R4 == "1"
+    !insertmacro SelectSection ${SecStartup}
+  ${EndIf}
+  ${If} $R2 == "1"
+    !insertmacro SelectSection ${SecOpenCode}
+  ${Else}
+    ${IfNot} ${Silent}
+      IfFileExists "$PROFILE\.config\opencode\*.*" opencode_found 0
+      IfFileExists "$PROFILE\.local\share\opencode\*.*" opencode_found opencode_config_not_found
+      opencode_found:
+        !insertmacro SelectSection ${SecOpenCode}
+      opencode_config_not_found:
+    ${EndIf}
+  ${EndIf}
+
+  ; WebView2 Runtime detection is informational only: the native notch pill
+  ; runs without WebView2, while the expanded receipt card needs the runtime.
+  StrCpy $R0 ""
+  ReadRegStr $R0 HKLM "SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" "pv"
+  ${If} $R0 == "0.0.0.0"
+    StrCpy $R0 ""
+  ${EndIf}
+  ${If} $R0 == ""
+    ReadRegStr $R0 HKLM "SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" "pv"
+    ${If} $R0 == "0.0.0.0"
+      StrCpy $R0 ""
+    ${EndIf}
+  ${EndIf}
+  ${If} $R0 == ""
+    ReadRegStr $R0 HKCU "Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" "pv"
+    ${If} $R0 == "0.0.0.0"
+      StrCpy $R0 ""
+    ${EndIf}
+  ${EndIf}
+  ${If} $R0 == ""
+    DetailPrint "WebView2 Runtime not detected (detect-only): expanded receipt card needs Microsoft Edge WebView2 Evergreen Runtime; native notch pill still works."
+    ${IfNot} ${Silent}
+      MessageBox MB_ICONEXCLAMATION|MB_OK "Microsoft Edge WebView2 Runtime was not detected.$\r$\n$\r$\nThe native notch pill will work, but the expanded receipt card requires Microsoft Edge WebView2 Runtime (included with Windows 11 and most Windows 10 devices)."
+    ${EndIf}
+  ${Else}
+    DetailPrint "WebView2 Runtime detected (pv=$R0)."
+  ${EndIf}
+FunctionEnd
+
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
-  !insertmacro MUI_DESCRIPTION_TEXT ${SecMain} "Installs the Agent Work Receipt notch shell, Rust daemon, WebView2 loader, and OpenCode bridge plugin payload."
-  !insertmacro MUI_DESCRIPTION_TEXT ${SecOpenCode} "Optional: copies awr-bridge.js into %USERPROFILE%\.config\opencode\plugins so OpenCode writes redacted session events to the local spool. Restart OpenCode afterwards."
+  !insertmacro MUI_DESCRIPTION_TEXT ${SecMain} "Installs the Agent Work Receipt notch, local daemon, WebView2 loader, and the bundled OpenCode plugin helper."
+  !insertmacro MUI_DESCRIPTION_TEXT ${SecDesktop} "Create a shortcut to Agent Work Receipt on your Desktop."
+  !insertmacro MUI_DESCRIPTION_TEXT ${SecOpenCode} "Recommended if you use OpenCode: copies awr-bridge.js into %USERPROFILE%\.config\opencode\plugins so the notch can show session activity. Restart OpenCode afterwards. Remove it any time with the Start Menu helper."
+  !insertmacro MUI_DESCRIPTION_TEXT ${SecStartup} "Start the notch automatically when you sign in to Windows. Recommended so the notch is there after a reboot; untick to skip."
 !insertmacro MUI_FUNCTION_DESCRIPTION_END
 
 Section "Uninstall"
@@ -197,6 +267,7 @@ Section "Uninstall"
   Delete "$SMPROGRAMS\AgentWorkReceipt\Uninstall Agent Work Receipt.lnk"
   RMDir "$SMPROGRAMS\AgentWorkReceipt"
   Delete "$DESKTOP\Agent Work Receipt.lnk"
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "AgentWorkReceipt"
 
   DeleteRegKey HKCU "${UNINSTALL_KEY}"
 
@@ -212,7 +283,7 @@ Section "Uninstall"
     Pop $1
     StrCmp $0 "0" 0 un_plugin_done
       Delete "$PROFILE\.config\opencode\plugins\awr-bridge.js"
-      DetailPrint "Removed installed OpenCode bridge plugin copy."
+      DetailPrint "Removed installed OpenCode bridge plugin copy. Restart OpenCode if it is currently running."
   un_plugin_done:
   DeleteRegKey HKCU "${APP_REG_KEY}"
 
@@ -233,6 +304,8 @@ Section "Uninstall"
   Delete "$INSTDIR\plugins\opencode\awr-bridge.js"
   RMDir "$INSTDIR\plugins\opencode"
   RMDir "$INSTDIR\plugins"
+  Delete "$INSTDIR\tools\awr-opencode.ps1"
+  RMDir "$INSTDIR\tools"
   Delete "$INSTDIR\install-opencode-plugin.cmd"
   Delete "$INSTDIR\awr-notch.exe"
   Delete "$INSTDIR\WebView2Loader.dll"
@@ -246,6 +319,8 @@ Section "Uninstall"
   Delete "$INSTDIR\journal.sqlite-wal"
   Delete "$INSTDIR\journal.sqlite-shm"
   Delete "$INSTDIR\opencode-spool.jsonl"
+  Delete "$INSTDIR\opencode-spool.jsonl.1"
+  Delete "$INSTDIR\notch-prefs.json"
 
   Delete "$INSTDIR\uninstall.exe"
   RMDir "$INSTDIR"

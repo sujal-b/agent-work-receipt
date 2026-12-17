@@ -14,7 +14,7 @@ import {
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const skipBuild = process.argv.includes("--skip-build");
-const setupExe = path.join(here, "awr-opencode-notch-setup.exe");
+const setupExe = path.join(here, "AgentWorkReceipt-Setup.exe");
 
 export function findMakensis() {
   const candidates = [
@@ -44,6 +44,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       WEBVIEW2_LOADER,
       DAEMON_EXE,
       path.join(repoRoot, "plugins", "opencode", "awr-bridge.js"),
+      path.join(repoRoot, "tools", "awr-opencode.ps1"),
     ];
     for (const file of inputs) {
       if (!existsSync(file)) throw new Error(`missing installer input: ${file}`);

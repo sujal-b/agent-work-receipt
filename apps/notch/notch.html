@@ -614,6 +614,44 @@ html.awr-lazy .exp-scroll{flex:1 1 auto;min-height:0;max-height:none;}
 .close-btn:hover{background:rgba(255,255,255,.12);color:var(--chalk);}
 .close-btn:active{transform:scale(.92);}
 .close-btn:focus-visible{outline:2px solid var(--c-wait);outline-offset:1px;}
+.close-btn[aria-expanded="true"]{background:rgba(255,255,255,.14);color:var(--chalk);}
+
+.prefs-drawer{
+  padding:8px 16px 12px;
+  border-top:1px solid var(--hair-soft);
+  background:rgba(255,255,255,.018);
+  display:flex;flex-direction:column;gap:6px;
+}
+.prefs-row{
+  display:flex;align-items:center;justify-content:space-between;gap:12px;
+  min-height:26px;font-size:11.5px;color:var(--ash);
+}
+.prefs-lbl{display:flex;align-items:center;gap:8px;min-width:0;}
+.prefs-sub{font-size:10.5px;color:var(--dim);}
+.prefs-pill{
+  height:22px;padding:0 9px;border-radius:999px;
+  border:1px solid var(--hair);background:var(--surface-1);
+  font-size:11px;font-weight:520;color:var(--ash);cursor:pointer;
+  transition:background-color 120ms var(--ease-out),border-color 120ms var(--ease-out),color 120ms var(--ease-out);
+}
+.prefs-pill:hover:not(:disabled){background:var(--surface-2);border-color:var(--hair-strong);color:var(--chalk);}
+.prefs-pill[data-on="true"]{background:rgba(52,211,153,.14);border-color:rgba(52,211,153,.38);color:var(--c-done-t);}
+.prefs-pill.warn{color:var(--c-fail);border-color:rgba(242,155,118,.35);}
+.prefs-pill.warn:hover:not(:disabled){background:rgba(242,155,118,.12);}
+.prefs-pill:disabled{opacity:.45;cursor:default;}
+.diag-list{
+  margin-top:10px;border:1px solid var(--hair);border-radius:var(--r-well);
+  background:var(--surface-1);overflow:hidden;
+}
+.diag-row{
+  display:flex;align-items:center;justify-content:space-between;gap:10px;
+  min-height:34px;padding:6px 12px;font-size:11.5px;color:var(--ash);
+}
+.diag-row + .diag-row{border-top:1px solid var(--hair-soft);}
+.diag-left{display:flex;align-items:center;gap:8px;min-width:0;}
+.diag-dot{width:6px;height:6px;border-radius:999px;background:var(--dim);flex:0 0 auto;}
+.diag-dot[data-s="ok"]{background:var(--c-done);}
+.diag-dot[data-s="warn"]{background:var(--c-wait);}
 
 .sess-bar{
   display:flex;align-items:center;gap:6px;
@@ -1014,7 +1052,10 @@ ul{list-style:none;margin:0;padding:0;}
   var selectedSessionId = /^[A-Za-z0-9_-]{1,128}$/.test(_sidRaw) ? _sidRaw : null;
   var showArchived = false;
   var confirmClearArmed = false;
+  var confirmDismissSid = "";
   var expanded = false;
+  var prefsOpen = false;
+  var shellState = null;
   var peeking = false;
   var peekData = null;
   var peekTimer = 0;
@@ -1235,7 +1276,7 @@ ul{list-style:none;margin:0;padding:0;}
       }).join(";")
     ].join("#") : "none";
     var actId = v.selected ? v.selected.session_id : (v.priority ? v.priority.session_id : "");
-    return actId + "||" + s.join("^") + "||" + rSig;
+    return actId + "||" + (v.offlinePaused ? "1" : "0") + "||" + s.join("^") + "||" + rSig;
   }
 
   function esc(s) {
@@ -1601,6 +1642,8 @@ ul{list-style:none;margin:0;padding:0;}
     if (stamp) {
       out.push('<span class="head-stamp" title="' + esc(stamp.title) + '">' + esc(stamp.text) + '</span>');
     }
+    out.push('<button type="button" class="close-btn" data-action="toggle-prefs" aria-expanded="' + (prefsOpen ? "true" : "false") + '" aria-label="Notch controls" title="Notch controls">' +
+      '<svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><circle cx="2.2" cy="6" r="1.1" fill="currentColor"/><circle cx="6" cy="6" r="1.1" fill="currentColor"/><circle cx="9.8" cy="6" r="1.1" fill="currentColor"/></svg></button>');
     out.push('<button type="button" class="close-btn" data-action="close" aria-label="Collapse receipt" title="Collapse (Esc)">' +
       '<svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="M3 3l6 6M9 3l-6 6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg></button>');
     out.push('</div></div>');
@@ -1610,6 +1653,32 @@ ul{list-style:none;margin:0;padding:0;}
       var tokTxt = formatTokensK(ctxTok);
       out.push('<div class="exp-prompt"><span class="exp-prompt-txt" title="' + esc(promptLine) + '">' + esc(promptLine) + '</span>' +
         (tokTxt ? '<span class="exp-prompt-meta">' + esc(tokTxt) + '</span>' : '') +
+        '</div>');
+    }
+    if (prefsOpen) {
+      var ss = shellState || {};
+      var canMgr = !!ss.can_manage;
+      var pState = ss.plugin_state || "unknown";
+      var pLabel = pState === "connected" ? "Connected" : (pState === "outdated" ? "Update available" : "Not installed");
+      out.push('<div class="prefs-drawer" role="region" aria-label="Notch controls">' +
+        '<div class="prefs-row"><span class="prefs-lbl">Mute pop-up alerts <span class="prefs-sub">(strip only)</span></span>' +
+        '<button type="button" class="prefs-pill" data-shell-cmd="toggle_mute" data-on="' + (ss.mute_peeks ? "true" : "false") + '">' + (ss.mute_peeks ? "Muted" : "Off") + '</button></div>' +
+        '<div class="prefs-row"><span class="prefs-lbl">Tuck when idle <span class="prefs-sub">(auto-shrink)</span></span>' +
+        '<button type="button" class="prefs-pill" data-shell-cmd="toggle_tuck_idle" data-on="' + (ss.tuck_when_idle ? "true" : "false") + '">' + (ss.tuck_when_idle ? "On" : "Off") + '</button></div>' +
+        '<div class="prefs-row"><span class="prefs-lbl">Tuck to top edge <span class="prefs-sub">(hide strip)</span></span>' +
+        '<button type="button" class="prefs-pill" data-shell-cmd="toggle_tuck_manual" data-on="' + (ss.tucked_manual ? "true" : "false") + '">' + (ss.tucked_manual ? "Tucked" : "Off") + '</button></div>' +
+        '<div class="prefs-row"><span class="prefs-lbl">Start with Windows</span>' +
+        '<button type="button" class="prefs-pill" data-shell-cmd="toggle_startup" data-on="' + (ss.startup_enabled ? "true" : "false") + '"' + (canMgr ? '' : ' disabled') + '>' + (ss.startup_enabled ? "On" : "Off") + '</button></div>' +
+        '<div class="prefs-row"><span class="prefs-lbl">OpenCode bridge <span class="prefs-sub">(' + esc(pLabel) + ')</span></span>' +
+        (canMgr && ss.has_plugin_helper
+          ? (pState === "connected"
+              ? '<button type="button" class="prefs-pill" data-shell-cmd="remove_plugin">Remove</button>'
+              : '<button type="button" class="prefs-pill" data-shell-cmd="install_plugin">' + (pState === "outdated" ? "Update" : "Install") + '</button>')
+          : '<span class="prefs-sub">' + esc(pLabel) + '</span>') +
+        '</div>' +
+        (ss.last_error ? '<div class="prefs-row"><span class="prefs-sub" style="color:var(--c-fail)">' + esc(ss.last_error) + '</span></div>' : '') +
+        '<div class="prefs-row"><span class="prefs-lbl">Exit notch cleanly</span>' +
+        '<button type="button" class="prefs-pill warn" data-shell-cmd="quit">Quit</button></div>' +
         '</div>');
     }
     out.push('</div>');
@@ -1632,7 +1701,7 @@ ul{list-style:none;margin:0;padding:0;}
           '<span class="sdot" data-l="' + esc(tabDot) + '"></span>' +
           '<span class="sm">' + esc(tabName) + '</span>' +
           '</button>' +
-          '<button type="button" class="sess-x" data-dismiss-sid="' + esc(s.session_id) + '" aria-label="Close ' + esc(tabName) + '" title="Close session">×</button>' +
+          '<button type="button" class="sess-x" data-dismiss-sid="' + esc(s.session_id) + '" aria-label="Remove ' + esc(tabName) + ' from history" title="Remove session from local history">×</button>' +
           '</div>');
       }
       if (liveTabs.length > 0 && archTabs.length > 0) {
@@ -1651,8 +1720,31 @@ ul{list-style:none;margin:0;padding:0;}
       out.push('<div class="notice"><h2>Daemon unreachable</h2>' +
         '<p>Waiting for pipe · auto-retry</p></div>');
     } else if (v.kind === "empty") {
-      out.push('<div class="notice"><h2>No sessions</h2>' +
-        '<p>Waiting for local agent activity</p></div>');
+      var ssEmpty = shellState;
+      out.push('<div class="notice"><h2>No sessions yet</h2>' +
+        '<p>Start an OpenCode session and the notch will pick it up automatically.</p>');
+      if (ssEmpty) {
+        var ps = ssEmpty.plugin_state || "unknown";
+        var pOk = ps === "connected";
+        var pTxt = pOk ? "OpenCode bridge plugin connected" : (ps === "outdated" ? "OpenCode bridge plugin update available" : "OpenCode bridge plugin not installed");
+        var sOk = !!ssEmpty.spool_found;
+        var sTxt = sOk ? "Local spool ready" : (pOk ? "Waiting for your next OpenCode session (restart OpenCode if just installed)" : "Local spool created on first OpenCode session");
+        out.push('<div class="diag-list">' +
+          '<div class="diag-row"><span class="diag-left"><span class="diag-dot" data-s="' + (pOk ? "ok" : "warn") + '"></span><span>' + esc(pTxt) + '</span></span>' +
+          (!pOk && ssEmpty.can_manage && ssEmpty.has_plugin_helper
+            ? '<button type="button" class="prefs-pill" data-shell-cmd="install_plugin">' + (ps === "outdated" ? "Update" : "Install") + '</button>'
+            : '') +
+          '</div>' +
+          '<div class="diag-row"><span class="diag-left"><span class="diag-dot" data-s="' + (sOk ? "ok" : "warn") + '"></span><span>' + esc(sTxt) + '</span></span></div>' +
+          '</div>' +
+          (ssEmpty.last_error ? '<p style="margin-top:8px;color:var(--c-fail)">' + esc(ssEmpty.last_error) + '</p>' : '') +
+          (!pOk && (!ssEmpty.can_manage || !ssEmpty.has_plugin_helper)
+            ? '<p style="margin-top:8px">Install via <b>Start Menu → Install OpenCode Plugin</b> (or <code>install-opencode-plugin.cmd</code>), then restart OpenCode.</p>'
+            : ''));
+      } else {
+        out.push('<p>First time here? Open Agent Work Receipt in the Start Menu and run Install OpenCode Plugin, then restart OpenCode.</p>');
+      }
+      out.push('</div>');
     } else if (!r) {
       out.push('<div class="notice"><h2>Receipt pending</h2>' +
         '<p>Observed · awaiting projection</p></div>');
@@ -1728,11 +1820,17 @@ ul{list-style:none;margin:0;padding:0;}
         out.push('<div class="group"><ul class="checks">');
         for (var j = 0; j < checks.length; j++) {
           var c = checks[j];
-          var label = c.status_label || c.status || "Unclear";
           var ek = String(c.status || "").indexOf("fail") >= 0 ? "fail"
             : (String(c.status || "").indexOf("pass") >= 0 ? "pass" : "unclear");
-          var fresh = c.freshness_label || c.freshness || "Unknown";
           var fkey = (c.freshness || "").toLowerCase();
+          var label = c.status_label || c.status || "Unclear";
+          if (c.asserted && fkey !== "stale") {
+            label = ek === "pass" ? "Agent-claimed pass" : (ek === "fail" ? "Agent-claimed failure" : "Agent-claimed result");
+          }
+          var fresh = c.freshness_label || c.freshness || "Unknown";
+          if (fkey === "stale" && label === "Stale") {
+            fresh = "After later edit";
+          }
           var cRunner = c.runner && c.runner !== "agent-asserted" ? String(c.runner).trim() : "";
           var cCnt = formatCheckCounts(c);
           out.push('<li>' +
@@ -1806,15 +1904,19 @@ ul{list-style:none;margin:0;padding:0;}
 
     if (r && active) {
       var footModel = modelLabel ? (String(modelLabel).split("/").pop() || modelLabel) : "";
-      var hval = (r.health || "unknown").toLowerCase();
+      var hval = v.offlinePaused ? "unavailable" : (r.health || "unknown").toLowerCase();
+      var footHealth = v.offlinePaused ? "Observer offline · reconnecting" : ("Observer " + (r.health || "unknown"));
+      var isDismissArmed = confirmDismissSid === active.session_id;
       out.push('<div class="cf"><span class="cf-meta"><i class="cf-hdot" data-h="' + esc(hval) + '"></i>' +
-        (footModel ? '<b>' + esc(footModel) + '</b>' : '<span>' + esc(r.health || "unknown") + '</span>') +
+        (footModel
+          ? '<b>' + esc(footModel) + '</b>' + (hval !== "healthy" ? '<span> · ' + esc(footHealth) + '</span>' : '')
+          : '<span>' + esc(footHealth) + '</span>') +
         '</span>' +
         '<div class="act-bar">' +
         '<button type="button" class="act-btn primary" data-action="resume" data-sid="' + esc(active.session_id) + '" title="Copy agent resume prompt (C)">Copy Resume</button>' +
         '<button type="button" class="act-btn" data-action="handoff" data-sid="' + esc(active.session_id) + '" title="Copy structured audit receipt">Receipt</button>' +
         '<button type="button" class="act-btn" data-action="open-ws" data-sid="' + esc(active.session_id) + '" title="Open workspace folder">Open</button>' +
-        '<button type="button" class="act-btn" data-action="dismiss-session" data-sid="' + esc(active.session_id) + '" title="Close this session">Close</button>' +
+        '<button type="button" class="act-btn' + (isDismissArmed ? ' warn' : '') + '" data-action="dismiss-session" data-sid="' + esc(active.session_id) + '" title="Remove session from local history">' + esc(isDismissArmed ? "Confirm?" : "Remove") + '</button>' +
         (v.sessions.length > 1 ? '<button type="button" class="act-btn" data-action="clear-all" title="Clear all sessions">' + esc(confirmClearArmed ? "Confirm?" : "Clear all") + '</button>' : '') +
         '</div></div>');
     }
@@ -1850,7 +1952,24 @@ ul{list-style:none;margin:0;padding:0;}
     }
     var closeBtn = detail.querySelector('[data-action="close"]');
     if (closeBtn) {
-      closeBtn.addEventListener("click", function (e) { e.stopPropagation(); setExpanded(false); });
+      closeBtn.addEventListener("click", function (e) { e.stopPropagation(); prefsOpen = false; setExpanded(false); });
+    }
+    var prefsBtn = detail.querySelector('[data-action="toggle-prefs"]');
+    if (prefsBtn) {
+      prefsBtn.addEventListener("click", function (e) {
+        e.stopPropagation();
+        prefsOpen = !prefsOpen;
+        if (prefsOpen) postType("awr-shell-cmd", { cmd: "refresh_shell_state" });
+        renderDetail(view, false, false);
+      });
+    }
+    var shellCmdBtns = detail.querySelectorAll("[data-shell-cmd]");
+    for (var sci = 0; sci < shellCmdBtns.length; sci++) {
+      shellCmdBtns[sci].addEventListener("click", function (e) {
+        e.stopPropagation();
+        var cmdName = e.currentTarget.getAttribute("data-shell-cmd");
+        if (cmdName) postType("awr-shell-cmd", { cmd: cmdName });
+      });
     }
     var sidBtn = detail.querySelector("[data-copy-sid]");
     if (sidBtn) {
@@ -1912,20 +2031,38 @@ ul{list-style:none;margin:0;padding:0;}
         renderDetail(view, false, false);
       });
     }
+    function removeSessionConfirmed(dsid, btn, armedLabel) {
+      if (!dsid) return;
+      if (confirmDismissSid !== dsid) {
+        confirmDismissSid = dsid;
+        if (btn) {
+          btn.textContent = armedLabel || "Confirm?";
+          btn.classList.add("warn");
+        }
+        setTimeout(function () {
+          if (confirmDismissSid === dsid) {
+            confirmDismissSid = "";
+            renderDetail(view, false, false);
+          }
+        }, 3000);
+        return;
+      }
+      confirmDismissSid = "";
+      ipc("delete_session", { session_id: dsid }).then(function (r) {
+        if (r && r.ok) {
+          var remaining = (view.sessions || []).filter(function (s) { return s.session_id !== dsid; });
+          if (selectedSessionId === dsid) selectedSessionId = null;
+          if (!remaining.length) setExpanded(false);
+          poll(true);
+        }
+      }, function () {});
+    }
     var dismissTabBtns = detail.querySelectorAll("[data-dismiss-sid]");
     for (var di = 0; di < dismissTabBtns.length; di++) {
       dismissTabBtns[di].addEventListener("click", function (e) {
         e.stopPropagation();
-        var dsid = e.currentTarget.getAttribute("data-dismiss-sid");
-        if (!dsid) return;
-        ipc("delete_session", { session_id: dsid }).then(function (r) {
-          if (r && r.ok) {
-            var remaining = (view.sessions || []).filter(function (s) { return s.session_id !== dsid; });
-            if (selectedSessionId === dsid) selectedSessionId = null;
-            if (!remaining.length) setExpanded(false);
-            poll(true);
-          }
-        }, function () {});
+        var btn = e.currentTarget;
+        removeSessionConfirmed(btn.getAttribute("data-dismiss-sid"), btn, "?");
       });
     }
     var resumeBtn = detail.querySelector('[data-action="resume"]');
@@ -1969,16 +2106,7 @@ ul{list-style:none;margin:0;padding:0;}
     if (dismissSessBtn) {
       dismissSessBtn.addEventListener("click", function (e) {
         e.stopPropagation();
-        var sid = dismissSessBtn.getAttribute("data-sid");
-        if (!sid) return;
-        ipc("delete_session", { session_id: sid }).then(function (r) {
-          if (r && r.ok) {
-            var remaining = (view.sessions || []).filter(function (s) { return s.session_id !== sid; });
-            if (selectedSessionId === sid) selectedSessionId = null;
-            if (!remaining.length) setExpanded(false);
-            poll(true);
-          }
-        }, function () {});
+        removeSessionConfirmed(dismissSessBtn.getAttribute("data-sid"), dismissSessBtn, "Confirm?");
       });
     }
     var clearAllBtn = detail.querySelector('[data-action="clear-all"]');
@@ -2217,11 +2345,12 @@ ul{list-style:none;margin:0;padding:0;}
       var lbl = sessionDisplayName(s);
 
       if (isWait) {
+        var wk = (r && r.waiting_kind) || s.waiting_kind || "";
         triggered = {
           session_id: s.session_id, kind: "waiting", lamp: "waiting", pulse: true,
-          headline: "Waiting for you", source: src, label: lbl,
+          headline: (wk === "form" || wk === "question") ? "Input required" : "Needs approval", source: src, label: lbl,
           ekey: ev ? ev.ekey : "none",
-          evidence: ev ? ev.text + (ev.counts ? " · " + ev.counts : "") : "Input needed",
+          evidence: ev ? ev.text + (ev.counts ? " · " + ev.counts : "") : "No check observed",
           file: file, ttl: 5400
         };
       } else if (isFail && !wasFail) {
@@ -2248,6 +2377,7 @@ ul{list-style:none;margin:0;padding:0;}
   }
 
   function setExpanded(next) {
+    if (!next) prefsOpen = false;
     if (LAZY_HOST) {
       if (!next) {
         postType("awr-notch-collapse", { immediate: true });
@@ -2439,7 +2569,22 @@ ul{list-style:none;margin:0;padding:0;}
     }).catch(function () {
       finishPoll();
       offlineStreak = Math.min(offlineStreak + 1, 6);
-      applyView({ kind: "unreachable", sessions: [], priority: null, selected: null, receipt: null }, animate);
+      var kept = view && view.kind === "live" ? (view.selected || view.priority) : null;
+      var keptWait = kept && (kept.lifecycle === "waiting" || kept.lifecycle === "waiting_reported");
+      if (keptWait) {
+        applyView({
+          kind: "live",
+          sessions: view.sessions,
+          liveSessions: view.liveSessions,
+          archivedSessions: view.archivedSessions,
+          priority: view.priority,
+          selected: view.selected,
+          receipt: view.receipt,
+          offlinePaused: true
+        }, animate);
+      } else {
+        applyView({ kind: "unreachable", sessions: [], priority: null, selected: null, receipt: null }, animate);
+      }
       scheduleNextPoll();
     });
   }
@@ -2495,6 +2640,7 @@ ul{list-style:none;margin:0;padding:0;}
   document.addEventListener("keydown", function (e) {
     if (e.key === "Escape") {
       confirmClearArmed = false;
+      confirmDismissSid = "";
       if (expanded) {
         setExpanded(false);
         try { strip.focus({ preventScroll: true }); } catch (err) { strip.focus(); }
@@ -2534,6 +2680,9 @@ ul{list-style:none;margin:0;padding:0;}
         poll(true);
       } else if (d.type === "awr-daemon-updated") {
         poll(true);
+      } else if (d.type === "awr-shell-state") {
+        shellState = d;
+        if (expanded) renderDetail(view, false, false);
       }
     });
   }
@@ -2585,7 +2734,7 @@ ul{list-style:none;margin:0;padding:0;}
     triggerPeek: function (sig) { showPeek(sig || {
       session_id: (view.priority && view.priority.session_id) || "sess_demo",
       kind: "waiting", lamp: "waiting", pulse: true,
-      headline: "Waiting for you", source: "OpenCode",
+      headline: "Needs approval", source: "OpenCode",
       label: "auth-refresh", ekey: "fail",
       evidence: "Observed failure · vitest · 1 fail · 2 pass",
       file: "session.ts", ttl: 4500

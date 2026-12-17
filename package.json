@@ -3,6 +3,14 @@
   "private": true,
   "version": "0.1.0",
   "description": "Windows top-screen notch and local work-receipt companion for OpenCode.",
+  "author": "Agent Work Receipt contributors",
+  "keywords": [
+    "opencode",
+    "windows",
+    "notch",
+    "webview2",
+    "developer-tools"
+  ],
   "license": "MIT",
   "type": "module",
   "workspaces": [

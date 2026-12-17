@@ -240,32 +240,35 @@ pub(crate) fn extract_test_runner(cmd: &str) -> Option<&'static str> {
 }
 
 fn scan_number_before_word(lower: &str, words: &[&str]) -> Option<i64> {
-    let bytes = lower.as_bytes();
-    for word in words {
-        let mut search_from = 0usize;
-        while let Some(rel) = lower[search_from..].find(word) {
-            let idx = search_from + rel;
-            let after = idx + word.len();
-            let boundary_after = after >= bytes.len() || !bytes[after].is_ascii_alphanumeric();
-            if boundary_after && idx > 0 {
-                let mut p = idx;
-                while p > 0 && (bytes[p - 1] == b' ' || bytes[p - 1] == b':') {
-                    p -= 1;
-                }
-                let end = p;
-                while p > 0 && bytes[p - 1].is_ascii_digit() {
-                    p -= 1;
-                }
-                let boundary_before = p == 0 || !bytes[p - 1].is_ascii_alphanumeric();
-                if p < end && boundary_before {
-                    if let Ok(n) = lower[p..end].parse::<i64>() {
-                        if (0..=1_000_000).contains(&n) {
-                            return Some(n);
+    // Scan lines from bottom to top so runner summaries at the tail win over earlier log lines.
+    for line in lower.lines().rev() {
+        let bytes = line.as_bytes();
+        for word in words {
+            let mut search_from = 0usize;
+            while let Some(rel) = line[search_from..].find(word) {
+                let idx = search_from + rel;
+                let after = idx + word.len();
+                let boundary_after = after >= bytes.len() || !bytes[after].is_ascii_alphanumeric();
+                if boundary_after && idx > 0 {
+                    let mut p = idx;
+                    while p > 0 && (bytes[p - 1] == b' ' || bytes[p - 1] == b':') {
+                        p -= 1;
+                    }
+                    let end = p;
+                    while p > 0 && bytes[p - 1].is_ascii_digit() {
+                        p -= 1;
+                    }
+                    let boundary_before = p == 0 || !bytes[p - 1].is_ascii_alphanumeric();
+                    if p < end && boundary_before {
+                        if let Ok(n) = line[p..end].parse::<i64>() {
+                            if (0..=1_000_000).contains(&n) {
+                                return Some(n);
+                            }
                         }
                     }
                 }
+                search_from = idx + word.len();
             }
-            search_from = idx + word.len();
         }
     }
     None
@@ -586,26 +589,18 @@ fn ingest_opencode_dbs(
                 && part_cols.contains("data")
                 && part_cols.contains("time_created");
             let perm_cols = sqlite_table_columns(&conn, "permission");
-            let has_perms = perm_cols.contains("id") && perm_cols.contains("time_updated");
-            let pending_perm = if has_perms {
-                let max_perm_ts: i64 = conn
-                    .query_row(
-                        "SELECT COALESCE(MAX(time_updated), 0) FROM permission",
-                        [],
-                        |r| r.get::<_, i64>(0),
-                    )
-                    .unwrap_or(0);
-                let norm_perm = if max_perm_ts > 0 && max_perm_ts.abs() < 100_000_000_000 {
-                    max_perm_ts.saturating_mul(1000)
-                } else {
-                    max_perm_ts
-                };
-                norm_perm > 0
-                    && norm_perm >= reg.opencode_db_min_ms
-                    && (now_ms - norm_perm).abs() < 300_000
-            } else {
-                false
-            };
+            let has_perms = perm_cols.contains("id")
+                && perm_cols.contains("time_updated")
+                && perm_cols.contains("session_id");
+            let mut perm_sql = String::from(
+                "SELECT COALESCE(MAX(time_updated), 0) FROM permission WHERE session_id = ?1",
+            );
+            if perm_cols.contains("resolved_at") {
+                perm_sql.push_str(" AND resolved_at IS NULL");
+            }
+            if perm_cols.contains("status") {
+                perm_sql.push_str(" AND LOWER(COALESCE(status, '')) NOT IN ('resolved', 'approved', 'denied', 'replied', 'completed', 'cancelled')");
+            }
 
             for row in iter.flatten() {
                 let (
@@ -623,6 +618,22 @@ fn ingest_opencode_dbs(
                 } else {
                     updated_ts
                 };
+                let pending_perm = if has_perms {
+                    let max_perm_ts: i64 = conn
+                        .query_row(&perm_sql, [&raw_id], |r| r.get::<_, i64>(0))
+                        .unwrap_or(0);
+                    let norm_perm = if max_perm_ts > 0 && max_perm_ts.abs() < 100_000_000_000 {
+                        max_perm_ts.saturating_mul(1000)
+                    } else {
+                        max_perm_ts
+                    };
+                    norm_perm > 0
+                        && norm_perm >= reg.opencode_db_min_ms
+                        && norm_perm >= norm_updated
+                        && (now_ms - norm_perm).abs() < 300_000
+                } else {
+                    false
+                };
                 let cursor_key = format!("{db_path}::{raw_id}");
                 if norm_updated < reg.opencode_db_min_ms {
                     insert_cursor(&mut reg.opencode_cursors, cursor_key, norm_updated);
@@ -637,7 +648,11 @@ fn ingest_opencode_dbs(
                 if norm_updated <= prev_cursor {
                     continue;
                 }
-                let sid = truncated_sha256_hex(&format!("{sref}{raw_id}"));
+                let sid = if raw_id.is_empty() {
+                    truncated_sha256_hex(&format!("{sref}{raw_id}"))
+                } else {
+                    raw_id.clone()
+                };
                 let cutoff = journal.dismissed_cutoff_ms(&sid);
                 if norm_updated <= cutoff {
                     insert_cursor(&mut reg.opencode_cursors, cursor_key, norm_updated);
@@ -782,7 +797,8 @@ fn ingest_opencode_dbs(
                                                     collect_text_segments(mo, &mut out_text, 32768);
                                                 }
                                                 let counts = extract_check_counts(&out_text);
-                                                let res = if code == 0 && status != "error" && counts.1.unwrap_or(0) == 0 { "passed" } else { "failed" };
+                                                let has_summary_fail = counts.1.unwrap_or(0) > 0 && counts.0.is_some();
+                                                let res = if code == 0 && status != "error" && !has_summary_fail { "passed" } else { "failed" };
                                                 let chk_payload = build_check_payload(runner, res, Some(code), counts);
                                                 events.push(make_generic_envelope(
                                                     "opencode",
@@ -2388,6 +2404,11 @@ pub(crate) fn ingest_opencode_spool(journal: &Journal, reg: &mut MultiTailRegist
                 ));
             }
             "waiting" => {
+                let wk = sanitize_waiting_kind(
+                    v.get("waitingKind")
+                        .and_then(Value::as_str)
+                        .unwrap_or("permission"),
+                );
                 let action = v
                     .get("action")
                     .and_then(Value::as_str)
@@ -2404,7 +2425,7 @@ pub(crate) fn ingest_opencode_spool(journal: &Journal, reg: &mut MultiTailRegist
                     Some(obs.clone()),
                     "I",
                     "session.waiting_reported",
-                    json!({"reason": "opencode_permission_asked", "action": action}),
+                    json!({"reason": "opencode_permission_asked", "action": action, "kind": wk}),
                 ));
             }
             "tool_after" => {
@@ -2453,13 +2474,13 @@ pub(crate) fn ingest_opencode_spool(journal: &Journal, reg: &mut MultiTailRegist
                             if !is_masked_shell_command(command) {
                                 let output = v.get("output").and_then(Value::as_str).unwrap_or("");
                                 let counts = extract_check_counts(output);
-                                let res =
-                                    if code == 0 && status != "error" && counts.1.unwrap_or(0) == 0
-                                    {
-                                        "passed"
-                                    } else {
-                                        "failed"
-                                    };
+                                let has_summary_fail =
+                                    counts.1.unwrap_or(0) > 0 && counts.0.is_some();
+                                let res = if code == 0 && status != "error" && !has_summary_fail {
+                                    "passed"
+                                } else {
+                                    "failed"
+                                };
                                 events.push(make_generic_envelope(
                                     "opencode",
                                     "plugin_spool",
@@ -2947,7 +2968,10 @@ fn enrich_opencode_meta_from_spool(sid: &str, kind: &str, v: &Value, obs: &str) 
                 .get("toolTitle")
                 .or_else(|| v.get("label"))
                 .and_then(Value::as_str);
-            if !tool.is_empty() {
+            if status == "error" {
+                meta.current_action_label = None;
+                meta.current_action_detail = None;
+            } else if !tool.is_empty() {
                 let (verb, detail) = format_opencode_tool_action(tool, cmd, fp, tgt, lbl);
                 meta.current_action_label = Some(verb);
                 meta.current_action_detail = detail;
@@ -2978,7 +3002,7 @@ fn enrich_opencode_meta_from_spool(sid: &str, kind: &str, v: &Value, obs: &str) 
                 Some(redacted.clone())
             };
             meta.current_action_label = Some(if wk == "question" || wk == "form" {
-                "Input needed".to_string()
+                "Input required".to_string()
             } else {
                 "Needs approval".to_string()
             });
@@ -3202,7 +3226,7 @@ fn sync_opencode_db_meta(conn: &rusqlite::Connection, raw_sid: &str, awr_sid: &s
         let meta = mmap.entry(awr_sid.to_string()).or_default();
         meta.last_touched_ms = meta_now_ms();
         if meta.parent_session_id.is_none() {
-            meta.parent_session_id = db_parent.map(|p| format!("opencode:{p}"));
+            meta.parent_session_id = db_parent;
         }
         if meta.model_label.is_none() {
             meta.model_label = db_model

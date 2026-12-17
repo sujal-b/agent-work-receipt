@@ -58,6 +58,25 @@ jobs:
       - name: Format check
         run: npm run format:check
 
+      - name: Check PowerShell scripts (ASCII-only & syntax)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($f in @('scripts\setup.ps1', 'tools\awr-opencode.ps1', 'setup.cmd')) {
+            $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path $f))
+            foreach ($b in $bytes) {
+              if ($b -gt 127) { throw "Non-ASCII byte 0x$($b.ToString('X2')) in $f" }
+            }
+          }
+          foreach ($ps in @('scripts\setup.ps1', 'tools\awr-opencode.ps1')) {
+            $errs = $null
+            [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $ps).Path, [ref]$null, [ref]$errs) | Out-Null
+            if ($errs -and $errs.Count -gt 0) {
+              $errs | ForEach-Object { Write-Error $_ }
+              exit 1
+            }
+          }
+
       - name: Audit JavaScript dependencies
         run: npm run audit
 

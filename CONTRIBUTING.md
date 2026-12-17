@@ -98,10 +98,13 @@ node apps/notch/smoke-single-instance.mjs
 - **Read-only boundary:** the notch and bridge must never approve
   permissions, submit forms, edit OpenCode configuration, or write to
   OpenCode data.
-- **Honest copy:** never use `Verified` or `Task completed`; the conservative
-  vocabulary is `Waiting for you`, `Updating`, `Finished`, `Quiet`, `Unknown`,
-  `Observed pass`, `Observed failure`, `Stale`, `No check observed`, and
-  `Unclear`. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#truthfulness-and-copy).
+- **Honest copy:** never use `Verified` or `Task completed`; the canonical
+  status vocabulary is `Needs approval`, `Input required`, `Working`,
+  `Retrying`, `Compacting`, `Finished`, `Failed`, `Stopped`, `Ready`, `Quiet`,
+  `Unknown`, and check/evidence vocabulary is `Observed pass`,
+  `Observed failure`, `Agent-claimed pass`, `Agent-claimed failure`, `Stale`,
+  `No check observed`, and `Unclear`. See
+  [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#truthfulness-and-copy).
 - **OpenCode contract:** bridge hooks/events must match the plugin API
   documented in
   [docs/engineering/opencode/OPENCODE_COMPATIBILITY.md](docs/engineering/opencode/OPENCODE_COMPATIBILITY.md).

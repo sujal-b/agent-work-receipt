@@ -17,15 +17,29 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 ensureWebView2Loader(shellExe);
 mkdirSync(outDir, { recursive: true });
 
-const now = Date.now();
 function fixtureLines(kind, cwd) {
+  // Timestamps are relative to each state's own capture so later states do not
+  // inherit stale fixtures from earlier ones.
+  const now = Date.now();
   const tS = now - 120000,
     tM = now - 90000,
     tE = now - 60000;
   const old = Date.parse("2026-01-01T10:00:00.000Z"),
     old2 = Date.parse("2026-01-01T10:01:00.000Z");
-  const sid = `ses_macro_${kind}`;
-  const title = `macro-${kind}`;
+  const labels = {
+    quiet: { title: "legacy-cleanup", prompt: "Archive unused route helpers" },
+    ready: { title: "config-parser", prompt: "Validate TOML override loader" },
+    active: { title: "auth-refresh", prompt: "Update token refresh error handling" },
+    waiting: { title: "auth-refresh", prompt: "Update token refresh error handling" },
+    "waiting-form": { title: "db-migrations", prompt: "Add index migration for sessions" },
+    "finished-live": { title: "vitest-suite", prompt: "Run auth unit tests after refactor" },
+    "finished-pass": { title: "vitest-suite", prompt: "Run auth unit tests after refactor" },
+    "active-fail": { title: "api-tests", prompt: "Verify session pagination edge cases" },
+    stale: { title: "checkout-flow", prompt: "Refactor cart discount rounding" },
+  };
+  const meta = labels[kind] || { title: kind, prompt: "Inspect workspace session" };
+  const sid = `ses_demo_${kind}`;
+  const title = meta.title;
   const boot = JSON.stringify({
     v: 1,
     boot: 111,
@@ -35,7 +49,7 @@ function fixtureLines(kind, cwd) {
   });
   const created = makeSpoolEntry(2, "created", sid, title, cwd, kind === "quiet" ? old : tS);
   const prompt = makeSpoolEntry(3, "prompt", sid, title, cwd, kind === "quiet" ? old : tS, {
-    text: "macro fixture",
+    text: meta.prompt,
   });
   if (kind === "quiet")
     return [
@@ -65,6 +79,37 @@ function fixtureLines(kind, cwd) {
       created,
       prompt,
       makeSpoolEntry(4, "waiting", sid, title, cwd, tM, { action: "edit src/auth.ts" }),
+    ];
+  if (kind === "waiting-form")
+    return [
+      boot,
+      created,
+      prompt,
+      makeSpoolEntry(4, "waiting", sid, title, cwd, tM, {
+        waitingKind: "form",
+        action: "Which migration strategy should I use?",
+      }),
+    ];
+  if (kind === "ready")
+    return [
+      boot,
+      created,
+      prompt,
+      makeSpoolEntry(4, "idle", sid, title, cwd, now - 5000, { outcome: "succeeded" }),
+    ];
+  if (kind === "finished-live")
+    return [
+      boot,
+      created,
+      prompt,
+      makeSpoolEntry(4, "tool_after", sid, title, cwd, now - 20000, {
+        tool: "bash",
+        status: "completed",
+        exit: 0,
+        command: "vitest run",
+        output: "Tests: 3 passed (3)",
+      }),
+      makeSpoolEntry(5, "idle", sid, title, cwd, now - 5000, { outcome: "succeeded" }),
     ];
   if (kind === "finished-pass")
     return [
@@ -175,7 +220,7 @@ async function runState(spec) {
   const dir = path.join(outDir, spec.name);
   const home = path.join(dir, "home");
   const localApp = path.join(dir, "localapp");
-  const repo = path.join(home, "repos", "macro-repo");
+  const repo = path.join(home, "repos", "opencode-workspace");
   const spoolDir = path.join(localApp, "AgentWorkReceipt");
   mkdirSync(spoolDir, { recursive: true });
   mkdirSync(repo, { recursive: true });
@@ -247,8 +292,8 @@ async function runState(spec) {
         makeSpoolEntry(
           9,
           evType,
-          `ses_macro_${spec.kind}`,
-          `macro-${spec.kind}`,
+          `ses_demo_${spec.kind}`,
+          spec.kind,
           repo,
           Date.now(),
           evType === "waiting" ? { action: "edit src/auth.ts" } : { outcome: "succeeded" },
@@ -338,9 +383,12 @@ const states = [
   { name: "empty" },
   { name: "offline", offline: true },
   { name: "quiet", kind: "quiet" },
+  { name: "ready", kind: "ready" },
   { name: "active", kind: "active", hover: true, midAnim: true },
   { name: "waiting", kind: "waiting", midAnim: true },
+  { name: "waiting-form", kind: "waiting-form" },
   { name: "waiting-solid", kind: "waiting", solid: true, skipExpand: true },
+  { name: "finished-live", kind: "finished-live" },
   { name: "finished-pass", kind: "finished-pass" },
   { name: "active-fail", kind: "active-fail" },
   { name: "stale", kind: "stale" },

@@ -1304,6 +1304,19 @@ impl NativeRenderer {
                     }
                     self.d2d_ctx.PopAxisAlignedClip();
                 }
+            } else if card_h < 22.0 {
+                let cx = card_x + card_w * 0.5;
+                let cy = card_y + card_h * 0.5;
+                let dot_col = Self::lamp_color(data.lamp);
+                let dot_b = self.brush_with(dot_col);
+                let mut ell = D2D1_ELLIPSE {
+                    radiusX: 2.8,
+                    radiusY: 2.8,
+                    ..Default::default()
+                };
+                ell.point.X = cx;
+                ell.point.Y = cy;
+                self.d2d_ctx.FillEllipse(&ell, dot_b);
             } else {
                 let cy = card_y + card_h * 0.5;
                 let baseline_y = cy + self.cap_status * 0.46;

@@ -59,16 +59,19 @@ use windows::{
             HiDpi::{GetDpiForWindow, SetProcessDpiAwareness, PROCESS_PER_MONITOR_DPI_AWARE},
             Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT},
             WindowsAndMessaging::{
-                CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW,
-                GetClientRect, GetMessageW, GetWindowRect, GetWindowThreadProcessId, IsWindow,
-                IsWindowVisible, KillTimer, PeekMessageW, PostMessageW, PostQuitMessage,
-                RegisterClassW, RegisterWindowMessageW, SendMessageTimeoutW, SetForegroundWindow,
-                SetLayeredWindowAttributes, SetTimer, SetWindowPos, ShowWindow, TranslateMessage,
-                HTCLIENT, HTTRANSPARENT, LWA_ALPHA, PM_REMOVE, SMTO_ABORTIFHUNG, SWP_NOACTIVATE,
-                SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, WA_INACTIVE, WINDOW_EX_STYLE,
-                WM_ACTIVATE, WM_APP, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
-                WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_QUIT, WM_SIZE, WM_TIMER, WNDCLASSW,
-                WS_CHILD, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+                AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
+                DestroyWindow, DispatchMessageW, FindWindowW, GetClientRect, GetCursorPos,
+                GetMessageW, GetWindowRect, GetWindowThreadProcessId, IsWindow, IsWindowVisible,
+                KillTimer, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW,
+                RegisterWindowMessageW, SendMessageTimeoutW, SetForegroundWindow,
+                SetLayeredWindowAttributes, SetTimer, SetWindowPos, ShowWindow, TrackPopupMenuEx,
+                TranslateMessage, HTCLIENT, HTTRANSPARENT, LWA_ALPHA, MF_CHECKED, MF_GRAYED,
+                MF_SEPARATOR, MF_STRING, MF_UNCHECKED, PM_REMOVE, SMTO_ABORTIFHUNG, SWP_NOACTIVATE,
+                SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+                WA_INACTIVE, WINDOW_EX_STYLE, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_DESTROY,
+                WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_QUIT,
+                WM_RBUTTONUP, WM_SIZE, WM_TIMER, WNDCLASSW, WS_CHILD, WS_EX_LAYERED,
+                WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
             },
         },
     },
@@ -104,6 +107,7 @@ const WEBVIEW_ADDITIONAL_ARGS: &str = "--disable-background-networking --disable
 const WM_APP_IPC_REPLY: u32 = WM_APP + 1;
 const WM_APP_NATIVE_DATA: u32 = WM_APP + 2;
 const WM_APP_ACTIVATE_EXPAND: u32 = WM_APP + 3;
+const WM_APP_SHELL_STATE: u32 = WM_APP + 4;
 
 macro_rules! logf {
     ($($arg:tt)*) => {
@@ -730,6 +734,553 @@ const NATIVE_AUTOEXPAND_TIMER_ID: usize = 12;
 const NATIVE_PEEK_W: f64 = 456.0;
 const NATIVE_PEEK_H: f64 = 74.0;
 const NATIVE_PEEK_TTL_MS: u64 = 4800;
+const NOTCH_W_TUCKED: f64 = 108.0;
+const NOTCH_H_TUCKED: f64 = 9.0;
+
+#[derive(Clone, Copy, Default)]
+struct NotchPrefs {
+    mute_peeks: bool,
+    tuck_when_idle: bool,
+    tucked_manual: bool,
+}
+
+static STARTUP_ENABLED_CACHE: AtomicBool = AtomicBool::new(false);
+static SHELL_LAST_ERROR: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+fn set_shell_last_error(err: Option<String>) {
+    let lock = SHELL_LAST_ERROR.get_or_init(|| Mutex::new(None));
+    if let Ok(mut g) = lock.lock() {
+        *g = err;
+    }
+}
+
+fn get_shell_last_error() -> Option<String> {
+    SHELL_LAST_ERROR
+        .get()
+        .and_then(|m| m.lock().ok().and_then(|g| g.clone()))
+}
+
+fn normalize_pipe_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 9 && trimmed[..9].eq_ignore_ascii_case(r"\\.\pipe\") {
+        trimmed[9..].to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn can_manage_system_integrations(pipe_name: &str) -> bool {
+    !test_mode() && normalize_pipe_name(pipe_name) == "agent-work-receipt"
+}
+
+fn notch_prefs_path(pipe_name: &str) -> Option<std::path::PathBuf> {
+    if !can_manage_system_integrations(pipe_name) {
+        return None;
+    }
+    let local = std::env::var_os("LOCALAPPDATA")?;
+    Some(
+        std::path::PathBuf::from(local)
+            .join("AgentWorkReceipt")
+            .join("notch-prefs.json"),
+    )
+}
+
+fn load_notch_prefs(pipe_name: &str) -> NotchPrefs {
+    let Some(path) = notch_prefs_path(pipe_name) else {
+        return NotchPrefs::default();
+    };
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return NotchPrefs::default();
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return NotchPrefs::default();
+    };
+    NotchPrefs {
+        mute_peeks: v
+            .get("mute_peeks")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false),
+        tuck_when_idle: v
+            .get("tuck_when_idle")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false),
+        tucked_manual: v
+            .get("tucked_manual")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false),
+    }
+}
+
+fn save_notch_prefs(pipe_name: &str, prefs: NotchPrefs) {
+    let Some(path) = notch_prefs_path(pipe_name) else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let json = serde_json::json!({
+        "mute_peeks": prefs.mute_peeks,
+        "tuck_when_idle": prefs.tuck_when_idle,
+        "tucked_manual": prefs.tucked_manual,
+    });
+    let _ = std::fs::write(path, json.to_string());
+}
+
+fn find_bundled_plugin_and_helper() -> (Option<std::path::PathBuf>, Option<std::path::PathBuf>) {
+    let mut roots: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        let mut cur = exe.parent().map(|p| p.to_path_buf());
+        for _ in 0..5 {
+            if let Some(dir) = cur {
+                roots.push(dir.clone());
+                cur = dir.parent().map(|p| p.to_path_buf());
+            } else {
+                break;
+            }
+        }
+    }
+    let mut plugin: Option<std::path::PathBuf> = None;
+    let mut helper: Option<std::path::PathBuf> = None;
+    for r in roots {
+        if plugin.is_none() {
+            let p = r.join("plugins").join("opencode").join("awr-bridge.js");
+            if p.is_file() {
+                plugin = Some(p);
+            }
+        }
+        if helper.is_none() {
+            let h = r.join("tools").join("awr-opencode.ps1");
+            if h.is_file() {
+                helper = Some(h);
+            }
+        }
+        if plugin.is_some() && helper.is_some() {
+            break;
+        }
+    }
+    (plugin, helper)
+}
+
+fn detect_opencode_plugin_state() -> (&'static str, bool, bool) {
+    let profile = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
+    let Some(home) = profile else {
+        return ("unknown", false, false);
+    };
+    let home_path = std::path::PathBuf::from(home);
+    let oc_dir = home_path.join(".config").join("opencode");
+    let oc_found = oc_dir.is_dir();
+    let dest = oc_dir.join("plugins").join("awr-bridge.js");
+    let spool_found = std::env::var_os("AWR_OPENCODE_SPOOL")
+        .filter(|s| !s.is_empty() && s != "off")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("LOCALAPPDATA").map(|l| {
+                std::path::PathBuf::from(l)
+                    .join("AgentWorkReceipt")
+                    .join("opencode-spool.jsonl")
+            })
+        })
+        .map(|p| p.is_file())
+        .unwrap_or(false);
+
+    if !dest.is_file() {
+        return ("missing", oc_found, spool_found);
+    }
+    let (bundled_opt, _) = find_bundled_plugin_and_helper();
+    if let Some(bundled) = bundled_opt {
+        let same = match (std::fs::read(&dest), std::fs::read(&bundled)) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => true,
+        };
+        if same {
+            ("connected", oc_found, spool_found)
+        } else {
+            ("outdated", oc_found, spool_found)
+        }
+    } else {
+        ("connected", oc_found, spool_found)
+    }
+}
+
+fn startup_enabled(pipe_name: &str) -> bool {
+    use std::os::windows::process::CommandExt;
+    if !can_manage_system_integrations(pipe_name) {
+        return false;
+    }
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let out = std::process::Command::new("reg.exe")
+        .args([
+            "query",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+            "/v",
+            "AgentWorkReceipt",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+    matches!(out, Ok(o) if o.status.success())
+}
+
+fn set_startup_enabled(pipe_name: &str, enable: bool) -> bool {
+    use std::os::windows::process::CommandExt;
+    if !can_manage_system_integrations(pipe_name) {
+        return false;
+    }
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    if enable {
+        let Ok(exe) = std::env::current_exe() else {
+            return false;
+        };
+        let val = format!("\"{}\"", exe.display());
+        let out = std::process::Command::new("reg.exe")
+            .args([
+                "add",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                "/v",
+                "AgentWorkReceipt",
+                "/t",
+                "REG_SZ",
+                "/d",
+                &val,
+                "/f",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        matches!(out, Ok(o) if o.status.success())
+    } else {
+        let out = std::process::Command::new("reg.exe")
+            .args([
+                "delete",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                "/v",
+                "AgentWorkReceipt",
+                "/f",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        matches!(out, Ok(o) if o.status.success())
+    }
+}
+
+fn run_plugin_helper(pipe_name: &str, action: &str) -> (bool, Option<String>) {
+    use std::os::windows::process::CommandExt;
+    if !can_manage_system_integrations(pipe_name) {
+        return (false, Some("Disabled in test mode".to_string()));
+    }
+    let (_, helper_opt) = find_bundled_plugin_and_helper();
+    let Some(helper) = helper_opt else {
+        return (false, Some("Plugin helper script not found".to_string()));
+    };
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let out = std::process::Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+        ])
+        .arg(&helper)
+        .args([action, "-Quiet"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+    match out {
+        Ok(o) if o.status.success() => (true, None),
+        Ok(o) => {
+            let txt = format!(
+                "{} {}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            );
+            let msg = txt
+                .lines()
+                .find(|l| l.contains("AWR_PLUGIN_ERROR"))
+                .map(|l| l.replace("AWR_PLUGIN_ERROR", "").trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    format!(
+                        "Plugin helper exited with code {}",
+                        o.status.code().unwrap_or(-1)
+                    )
+                });
+            (false, Some(msg))
+        }
+        Err(e) => (false, Some(format!("Failed to run PowerShell: {e}"))),
+    }
+}
+
+fn spawn_shell_action(hwnd: HWND, pipe_name: String, action: &'static str) {
+    let hwnd_raw = hwnd.0 as isize;
+    std::thread::spawn(move || {
+        match action {
+            "refresh_startup" => {
+                let on = startup_enabled(&pipe_name);
+                STARTUP_ENABLED_CACHE.store(on, std::sync::atomic::Ordering::SeqCst);
+            }
+            "toggle_startup" => {
+                let cur = startup_enabled(&pipe_name);
+                let ok = set_startup_enabled(&pipe_name, !cur);
+                let on = startup_enabled(&pipe_name);
+                STARTUP_ENABLED_CACHE.store(on, std::sync::atomic::Ordering::SeqCst);
+                set_shell_last_error(if ok {
+                    None
+                } else {
+                    Some("Could not update Windows startup setting".to_string())
+                });
+            }
+            "install_plugin" => {
+                let (_, err) = run_plugin_helper(&pipe_name, "install");
+                set_shell_last_error(err);
+            }
+            "remove_plugin" => {
+                let (_, err) = run_plugin_helper(&pipe_name, "remove");
+                set_shell_last_error(err);
+            }
+            _ => {}
+        }
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(hwnd_raw as *mut c_void)),
+                WM_APP_SHELL_STATE,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    });
+}
+
+fn build_shell_state_json(pipe_name: &str, prefs: NotchPrefs) -> String {
+    let can_manage = can_manage_system_integrations(pipe_name);
+    let (plugin_state, opencode_found, spool_found) = detect_opencode_plugin_state();
+    let (_, helper_opt) = find_bundled_plugin_and_helper();
+    let startup = STARTUP_ENABLED_CACHE.load(std::sync::atomic::Ordering::SeqCst);
+    let last_err = get_shell_last_error();
+    serde_json::json!({
+        "type": "awr-shell-state",
+        "mute_peeks": prefs.mute_peeks,
+        "tuck_when_idle": prefs.tuck_when_idle,
+        "tucked_manual": prefs.tucked_manual,
+        "startup_enabled": startup,
+        "can_manage": can_manage,
+        "has_plugin_helper": helper_opt.is_some(),
+        "plugin_state": plugin_state,
+        "opencode_found": opencode_found,
+        "spool_found": spool_found,
+        "last_error": last_err,
+    })
+    .to_string()
+}
+
+fn push_shell_state_to_webview() {
+    let json_opt = NATIVE_HOST.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .map(|st| build_shell_state_json(&st.pipe_name, st.prefs))
+    });
+    if let Some(json) = json_opt {
+        BRIDGE_WEBVIEW.with(|w| {
+            if let Some(wv) = w.borrow().as_ref() {
+                post_web_message_json(wv, &json);
+            }
+        });
+    }
+}
+
+fn native_is_idle_or_empty(data: &NativeNotchData) -> bool {
+    matches!(data.lamp, NativeLamp::Quiet)
+}
+
+fn native_is_tucked(st: &NativeHostState) -> bool {
+    !st.expanded
+        && !st.peeking
+        && !st.hovered
+        && (st.prefs.tucked_manual
+            || (st.prefs.tuck_when_idle && native_is_idle_or_empty(&st.data)))
+}
+
+fn native_apply_collapsed_targets(st: &mut NativeHostState) {
+    if st.expanded || st.peeking {
+        return;
+    }
+    if native_is_tucked(st) {
+        st.spring_w.target = NOTCH_W_TUCKED;
+        st.spring_h.target = NOTCH_H_TUCKED;
+        st.spring_r.target = NOTCH_H_TUCKED * 0.5;
+    } else {
+        st.spring_w.target = st.collapsed_w;
+        st.spring_h.target = NOTCH_H_COLLAPSED;
+        st.spring_r.target = NOTCH_H_COLLAPSED * 0.5;
+    }
+}
+
+fn show_native_context_menu(hwnd: HWND) {
+    let snap = NATIVE_HOST.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .map(|st| (st.expanded, st.prefs, st.pipe_name.clone()))
+    });
+    let Some((expanded, prefs, pipe_name)) = snap else {
+        return;
+    };
+    let can_manage = can_manage_system_integrations(&pipe_name);
+    let startup_on = STARTUP_ENABLED_CACHE.load(std::sync::atomic::Ordering::SeqCst);
+    let (plugin_state, _, _) = detect_opencode_plugin_state();
+    let (_, helper_opt) = find_bundled_plugin_and_helper();
+
+    let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
+        return;
+    };
+
+    let append_item = |id: usize, label: &str, checked: bool, disabled: bool| {
+        let mut flags = MF_STRING;
+        if checked {
+            flags |= MF_CHECKED;
+        } else {
+            flags |= MF_UNCHECKED;
+        }
+        if disabled {
+            flags |= MF_GRAYED;
+        }
+        let w: Vec<u16> = label.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            let _ = AppendMenuW(menu, flags, id, PCWSTR(w.as_ptr()));
+        }
+    };
+    let append_sep = || unsafe {
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+    };
+
+    append_item(
+        1001,
+        if expanded {
+            "Collapse receipt"
+        } else {
+            "Expand receipt"
+        },
+        false,
+        false,
+    );
+    append_sep();
+    append_item(1002, "Mute pop-up alerts", prefs.mute_peeks, false);
+    append_item(1003, "Tuck when idle", prefs.tuck_when_idle, false);
+    append_item(
+        1004,
+        if prefs.tucked_manual {
+            "Show full strip"
+        } else {
+            "Tuck to top edge"
+        },
+        prefs.tucked_manual,
+        false,
+    );
+    append_sep();
+    append_item(1005, "Start with Windows", startup_on, !can_manage);
+    match plugin_state {
+        "connected" => {
+            append_item(1006, "OpenCode plugin: Connected", true, true);
+            if can_manage && helper_opt.is_some() {
+                append_item(1007, "Remove OpenCode plugin", false, false);
+            }
+        }
+        "outdated" => append_item(
+            1006,
+            "Update OpenCode plugin",
+            false,
+            !can_manage || helper_opt.is_none(),
+        ),
+        _ => append_item(
+            1006,
+            "Install OpenCode plugin",
+            false,
+            !can_manage || helper_opt.is_none(),
+        ),
+    }
+    append_sep();
+    append_item(1009, "Quit Agent Work Receipt", false, false);
+
+    let mut pt = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(hwnd);
+    }
+    let cmd = unsafe {
+        TrackPopupMenuEx(
+            menu,
+            (TPM_RETURNCMD | TPM_RIGHTBUTTON).0,
+            pt.x,
+            pt.y,
+            hwnd,
+            None,
+        )
+    };
+    unsafe {
+        let _ = DestroyMenu(menu);
+    }
+
+    match cmd.0 {
+        1001 => {
+            if expanded {
+                native_collapse();
+            } else {
+                native_expand();
+            }
+        }
+        1002 => {
+            NATIVE_HOST.with(|cell| {
+                if let Some(st) = cell.borrow_mut().as_mut() {
+                    st.prefs.mute_peeks = !st.prefs.mute_peeks;
+                    if st.prefs.mute_peeks && st.peeking {
+                        st.peeking = false;
+                        st.peek_deadline = None;
+                        native_apply_collapsed_targets(st);
+                        native_set_spring_timer(st, 8);
+                        native_render_st(st);
+                    }
+                    save_notch_prefs(&st.pipe_name, st.prefs);
+                }
+            });
+            push_shell_state_to_webview();
+        }
+        1003 => {
+            NATIVE_HOST.with(|cell| {
+                if let Some(st) = cell.borrow_mut().as_mut() {
+                    st.prefs.tuck_when_idle = !st.prefs.tuck_when_idle;
+                    save_notch_prefs(&st.pipe_name, st.prefs);
+                    native_apply_collapsed_targets(st);
+                    st.last_tick = Instant::now();
+                    native_set_spring_timer(st, 8);
+                    native_render_st(st);
+                }
+            });
+            push_shell_state_to_webview();
+        }
+        1004 => {
+            NATIVE_HOST.with(|cell| {
+                if let Some(st) = cell.borrow_mut().as_mut() {
+                    st.prefs.tucked_manual = !st.prefs.tucked_manual;
+                    save_notch_prefs(&st.pipe_name, st.prefs);
+                    native_apply_collapsed_targets(st);
+                    st.last_tick = Instant::now();
+                    native_set_spring_timer(st, 8);
+                    native_render_st(st);
+                }
+            });
+            push_shell_state_to_webview();
+        }
+        1005 => {
+            spawn_shell_action(hwnd, pipe_name, "toggle_startup");
+        }
+        1006 => {
+            spawn_shell_action(hwnd, pipe_name, "install_plugin");
+        }
+        1007 => {
+            spawn_shell_action(hwnd, pipe_name, "remove_plugin");
+        }
+        1009 => unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+        },
+        _ => {}
+    }
+}
 
 struct NativeHostState {
     renderer: NativeRenderer,
@@ -741,6 +1292,7 @@ struct NativeHostState {
     work: RECT,
     solid: bool,
     pipe_name: String,
+    prefs: NotchPrefs,
     com_initialized: bool,
     webview_initializing: bool,
     expanded: bool,
@@ -1990,6 +2542,80 @@ fn handle_bridge_message(text: &str, pipe_name: &str, webview: &ICoreWebView2) {
             }
             return;
         }
+        Some("awr-shell-cmd") => {
+            let cmd = v
+                .get("cmd")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            match cmd {
+                "quit" => {
+                    if let Some(hwnd) = NATIVE_HOST.with(|c| c.borrow().as_ref().map(|s| s.hwnd)) {
+                        unsafe {
+                            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                        }
+                    }
+                }
+                "toggle_mute" => {
+                    NATIVE_HOST.with(|cell| {
+                        if let Some(st) = cell.borrow_mut().as_mut() {
+                            st.prefs.mute_peeks = !st.prefs.mute_peeks;
+                            save_notch_prefs(&st.pipe_name, st.prefs);
+                        }
+                    });
+                    push_shell_state_to_webview();
+                }
+                "toggle_tuck_idle" => {
+                    NATIVE_HOST.with(|cell| {
+                        if let Some(st) = cell.borrow_mut().as_mut() {
+                            st.prefs.tuck_when_idle = !st.prefs.tuck_when_idle;
+                            save_notch_prefs(&st.pipe_name, st.prefs);
+                            native_apply_collapsed_targets(st);
+                            native_set_spring_timer(st, 8);
+                            native_render_st(st);
+                        }
+                    });
+                    push_shell_state_to_webview();
+                }
+                "toggle_tuck_manual" => {
+                    NATIVE_HOST.with(|cell| {
+                        if let Some(st) = cell.borrow_mut().as_mut() {
+                            st.prefs.tucked_manual = !st.prefs.tucked_manual;
+                            save_notch_prefs(&st.pipe_name, st.prefs);
+                            native_apply_collapsed_targets(st);
+                            native_set_spring_timer(st, 8);
+                            native_render_st(st);
+                        }
+                    });
+                    push_shell_state_to_webview();
+                }
+                "toggle_startup" | "install_plugin" | "remove_plugin" => {
+                    let info = NATIVE_HOST
+                        .with(|c| c.borrow().as_ref().map(|s| (s.hwnd, s.pipe_name.clone())));
+                    if let Some((hwnd, pn)) = info {
+                        let act = match cmd {
+                            "toggle_startup" => "toggle_startup",
+                            "install_plugin" => "install_plugin",
+                            _ => "remove_plugin",
+                        };
+                        spawn_shell_action(hwnd, pn, act);
+                    }
+                }
+                "refresh_shell_state" => {
+                    set_shell_last_error(None);
+                    let info = NATIVE_HOST
+                        .with(|c| c.borrow().as_ref().map(|s| (s.hwnd, s.pipe_name.clone())));
+                    if let Some((hwnd, pn)) = info {
+                        if can_manage_system_integrations(&pn) {
+                            spawn_shell_action(hwnd, pn, "refresh_startup");
+                        } else {
+                            push_shell_state_to_webview();
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
         _ => {}
     }
     match v.get("kind").and_then(serde_json::Value::as_str) {
@@ -2505,7 +3131,7 @@ fn native_position_webview_child(st: &mut NativeHostState, w_log: f64, h_log: f6
 
 fn native_render_st(st: &mut NativeHostState) {
     let cur_w = st.spring_w.pos.max(60.0);
-    let cur_h = st.spring_h.pos.max(24.0);
+    let cur_h = st.spring_h.pos.max(8.0);
     let cur_r = st.spring_r.pos.max(4.0);
     let pad_x_log = if st.solid { 0.0 } else { NOTCH_PAD_X };
     let pad_top_log = if st.solid { 0.0 } else { NOTCH_PAD_TOP };
@@ -2628,9 +3254,7 @@ fn native_step_timer() {
                         dismiss_peek = true;
                         st.peeking = false;
                         st.peek_deadline = None;
-                        st.spring_w.target = st.collapsed_w;
-                        st.spring_h.target = NOTCH_H_COLLAPSED;
-                        st.spring_r.target = NOTCH_H_COLLAPSED * 0.5;
+                        native_apply_collapsed_targets(st);
                     } else {
                         keep_running = true;
                     }
@@ -2967,6 +3591,14 @@ fn ensure_lazy_webview_and_show() {
             &webview,
             &format!(r#"{{"type":"awr-glass","rung":"{rung}"}}"#),
         );
+        let shell_state_json = NATIVE_HOST.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .map(|st| build_shell_state_json(&st.pipe_name, st.prefs))
+        });
+        if let Some(js) = shell_state_json {
+            post_web_message_json(&webview, &js);
+        }
         Ok(())
     })();
 
@@ -3068,9 +3700,7 @@ fn native_collapse() {
         });
         let max_cw = native_collapsed_max_w(st.work, st.solid);
         st.collapsed_w = st.renderer.measure_collapsed_width(&st.data, max_cw);
-        st.spring_w.target = st.collapsed_w;
-        st.spring_h.target = NOTCH_H_COLLAPSED;
-        st.spring_r.target = NOTCH_H_COLLAPSED * 0.5;
+        native_apply_collapsed_targets(st);
         st.last_tick = Instant::now();
         native_set_spring_timer(st, 8);
         let _ = unsafe {
@@ -3098,9 +3728,7 @@ fn dismiss_native_peek() {
             }
             st.peeking = false;
             st.peek_deadline = None;
-            st.spring_w.target = st.collapsed_w;
-            st.spring_h.target = NOTCH_H_COLLAPSED;
-            st.spring_r.target = NOTCH_H_COLLAPSED * 0.5;
+            native_apply_collapsed_targets(st);
             st.last_tick = Instant::now();
             native_set_spring_timer(st, 8);
             native_render_st(st);
@@ -3119,7 +3747,10 @@ fn handle_native_data_update() {
     NATIVE_HOST.with(|cell| {
         let mut borrow = cell.borrow_mut();
         let Some(st) = borrow.as_mut() else { return };
-        let peek_opt = data.peek.take();
+        let mut peek_opt = data.peek.take();
+        if st.prefs.mute_peeks {
+            peek_opt = None;
+        }
         let incoming_offline = data.lamp == NativeLamp::Offline;
         let prior_peek = if st.peeking && !incoming_offline {
             st.data.peek.clone()
@@ -3154,9 +3785,7 @@ fn handle_native_data_update() {
                 st.spring_r.target = 22.0;
                 logf!("NOTCH_PEEK active=true source=native");
             } else if !st.peeking {
-                st.spring_w.target = st.collapsed_w;
-                st.spring_h.target = NOTCH_H_COLLAPSED;
-                st.spring_r.target = NOTCH_H_COLLAPSED * 0.5;
+                native_apply_collapsed_targets(st);
             }
             st.last_tick = Instant::now();
             native_set_spring_timer(st, 8);
@@ -3208,6 +3837,10 @@ extern "system" fn native_window_proc(
             WM_APP_ACTIVATE_EXPAND => {
                 native_expand();
                 let _ = SetForegroundWindow(hwnd);
+                LRESULT(0)
+            }
+            WM_APP_SHELL_STATE => {
+                push_shell_state_to_webview();
                 LRESULT(0)
             }
             WM_TIMER => match w_param.0 {
@@ -3286,6 +3919,8 @@ extern "system" fn native_window_proc(
                                     };
                                 }
                             }
+                            native_apply_collapsed_targets(st);
+                            st.last_tick = Instant::now();
                             native_set_spring_timer(st, 8);
                             native_render_st(st);
                         }
@@ -3304,11 +3939,17 @@ extern "system" fn native_window_proc(
                                 st.peek_deadline =
                                     Some(Instant::now() + Duration::from_millis(rem));
                             }
+                            native_apply_collapsed_targets(st);
+                            st.last_tick = Instant::now();
                             native_set_spring_timer(st, 8);
                             native_render_st(st);
                         }
                     }
                 });
+                LRESULT(0)
+            }
+            WM_RBUTTONUP => {
+                show_native_context_menu(hwnd);
                 LRESULT(0)
             }
             WM_LBUTTONUP => {
@@ -3696,16 +4337,22 @@ fn build_native_snapshot(
                     title
                 };
                 if is_wait {
+                    let wait_kind = s.get("waiting_kind").and_then(|v| v.as_str()).unwrap_or("");
+                    let headline = if wait_kind == "form" || wait_kind == "question" {
+                        "Input required"
+                    } else {
+                        "Needs approval"
+                    };
                     peek_alert = Some(NativePeekInfo {
                         session_id: sid.clone(),
                         lamp: NativeLamp::Waiting,
-                        headline: "Waiting for you".to_string(),
+                        headline: headline.to_string(),
                         source: src,
                         label: label_s,
                         evidence: ev
                             .as_ref()
                             .map(native_peek_evidence)
-                            .unwrap_or_else(|| "Input needed".to_string()),
+                            .unwrap_or_else(|| "No check observed".to_string()),
                         tone: ev
                             .as_ref()
                             .map(|e| e.tone)
@@ -3837,7 +4484,7 @@ fn build_native_snapshot(
     let status_word = match lc.as_str() {
         "waiting_reported" | "waiting" => {
             if waiting_kind == "form" || waiting_kind == "question" {
-                "Input needed".to_string()
+                "Input required".to_string()
             } else {
                 "Needs approval".to_string()
             }
@@ -3932,25 +4579,18 @@ fn build_native_snapshot(
             check_stale = ev.stale;
             let show_check = !is_active_like || ev.is_fail;
             if show_check {
-                check_text = if ev.is_fail {
-                    "Checks failed".to_string()
-                } else if ev.stale {
+                check_text = if ev.stale {
                     "Stale".to_string()
                 } else {
-                    match ev.tone {
-                        NativeCheckTone::Pass => "Tests passed".to_string(),
-                        NativeCheckTone::Fail => "Checks failed".to_string(),
-                        NativeCheckTone::Unclear => "Unclear".to_string(),
-                        NativeCheckTone::None => String::new(),
-                    }
+                    ev.label.clone()
                 };
             }
         } else if !is_active_like && lamp == NativeLamp::Done {
-            check_text = "No tests run".to_string();
+            check_text = "No check observed".to_string();
             check_tone = NativeCheckTone::None;
         }
     } else if !is_active_like && lamp == NativeLamp::Done {
-        check_text = "No tests run".to_string();
+        check_text = "No check observed".to_string();
         check_tone = NativeCheckTone::None;
     }
 
@@ -4390,6 +5030,7 @@ fn run_native_notch(pipe_name: &str) -> BoxResult<i32> {
     NATIVE_HOST_ACTIVE.store(true, std::sync::atomic::Ordering::SeqCst);
     NATIVE_STOP.store(false, std::sync::atomic::Ordering::SeqCst);
 
+    let init_prefs = load_notch_prefs(pipe_name);
     let init_data = NativeNotchData::default();
     let init_cw =
         renderer.measure_collapsed_width(&init_data, native_collapsed_max_w(work, solid_forced));
@@ -4403,6 +5044,7 @@ fn run_native_notch(pipe_name: &str) -> BoxResult<i32> {
         work,
         solid: solid_forced,
         pipe_name: pipe_name.to_string(),
+        prefs: init_prefs,
         com_initialized: false,
         webview_initializing: false,
         expanded: false,
@@ -4426,8 +5068,12 @@ fn run_native_notch(pipe_name: &str) -> BoxResult<i32> {
         autoexpand_done: false,
         timer_ms: 0,
     };
+    native_apply_collapsed_targets(&mut host);
+    host.spring_w.snap(host.spring_w.target);
+    host.spring_h.snap(host.spring_h.target);
+    host.spring_r.snap(host.spring_r.target);
 
-    let (px, py, pw, ph, _) = native_snap_size_px(&host, init_cw, NOTCH_H_COLLAPSED);
+    let (px, py, pw, ph, _) = native_snap_size_px(&host, host.spring_w.pos, host.spring_h.pos);
     unsafe {
         let topmost = HWND(-1_isize as *mut c_void);
         let _ = SetWindowPos(hwnd, Some(topmost), px, py, pw, ph, SWP_NOACTIVATE);
@@ -4436,6 +5082,9 @@ fn run_native_notch(pipe_name: &str) -> BoxResult<i32> {
     let com_init = host.com_initialized;
     let _ = com_init;
     NATIVE_HOST.with(|cell| *cell.borrow_mut() = Some(host));
+    if can_manage_system_integrations(pipe_name) {
+        spawn_shell_action(hwnd, pipe_name.to_string(), "refresh_startup");
+    }
 
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -4799,8 +5448,9 @@ fn run() -> BoxResult<i32> {
     let no_nav = std::env::var("AWR_SHELL_NO_NAV")
         .map(|v| v == "1")
         .unwrap_or(false);
-    let pipe_name =
-        std::env::var("AWR_RUST_PIPE_NAME").unwrap_or_else(|_| "agent-work-receipt".to_string());
+    let pipe_name = normalize_pipe_name(
+        &std::env::var("AWR_RUST_PIPE_NAME").unwrap_or_else(|_| "agent-work-receipt".to_string()),
+    );
     if let NotchGuard::Blocked = acquire_notch_guard(&pipe_name) {
         return Ok(0);
     }

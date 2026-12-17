@@ -186,6 +186,7 @@ formatting, and tests only. It is not included in the installer:
 - `prettier` — MIT
 - `typescript` — Apache-2.0
 - `@types/node` — MIT
+- `zod` — MIT (used by TypeScript contracts workspace)
 
 After `npm ci`, the exact license text for each package is available under
 `node_modules/<package>/LICENSE*`.

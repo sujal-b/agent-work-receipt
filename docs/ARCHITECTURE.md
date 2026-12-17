@@ -49,12 +49,13 @@ permissions, answers forms, edits OpenCode configuration, or writes to OpenCode 
 
 - The UI never claims a check is "Verified" or that a task is "Task completed" from observed
   output alone. Check states are phrased conservatively: `Observed pass`, `Observed failure`,
-  `Stale`, `No check observed`, `Unclear`.
+  `Agent-claimed pass`, `Agent-claimed failure`, `Stale`, `No check observed`, `Unclear`.
 - A check becomes `Stale` when a workspace edit is observed after the check started.
 - Commands that do not match a recognized check runner, or that mask failure (`|| true`, `|| :`,
   `; true`, `; exit 0`, `&& true`, etc.), never produce `Observed pass`.
 - Lifecycle, connection state, and evidence are separate state machines. Losing the daemon or
-  event stream never fabricates completion or overwrites a known `Waiting for you` state.
+  event stream never fabricates completion or overwrites a known `Needs approval` /
+  `Input required` waiting state.
 - Child sessions (`parentID`) keep the parent active or waiting while a child is running.
 - OpenCode `--standalone` sessions do not appear on the shared background service's SSE stream;
   they appear only in local history/database reads. The UI does not claim otherwise.
@@ -123,5 +124,6 @@ unverified paths (such as live interactive permission and form replies) are docu
 | `fixtures/opencode/v2.5.1/` | Sanitized REST and SSE capture fixtures |
 | `tests/security/` | Bridge redaction/burst/lifecycle and daemon stress tests |
 | `installer/` | NSIS script, installer build script, end-to-end installer smoke test |
-| `scripts/` | Release build orchestrator |
+| `scripts/` | Release build orchestrator (`build.mjs`) and one-command source setup (`setup.ps1`) |
+| `tools/` | OpenCode bridge plugin lifecycle helper (`awr-opencode.ps1`) |
 | `docs/` | Architecture, installer, OpenCode compatibility, notch design/quality docs, ADR |

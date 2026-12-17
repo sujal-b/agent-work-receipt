@@ -831,10 +831,10 @@ function statusWordForLifecycle(
 ): string {
   switch (lc) {
     case "waiting":
-      return waiting?.kind === "form" ? "Input required" : "Waiting for you";
+      return waiting?.kind === "form" ? "Input required" : "Needs approval";
     case "working":
     case "thinking":
-      return "Updating";
+      return "Working";
     case "retrying":
       return "Retrying";
     case "compacting":
@@ -842,11 +842,11 @@ function statusWordForLifecycle(
     case "finished":
       return "Finished";
     case "interrupted":
-      return "Quiet";
+      return "Stopped";
     case "failed":
       return "Failed";
     case "idle":
-      return "Quiet";
+      return "Ready";
   }
 }
 
