@@ -1,0 +1,3513 @@
+use crate::*;
+use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+const OPENCODE_SESSION_LIMIT: usize = 32;
+const OPENCODE_PART_LIMIT_PER_SESSION: usize = 200;
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct DiscoveredHomes {
+    pub opencode_dbs: Vec<String>,
+    pub watch_dirs: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct EnabledAdapters {
+    pub opencode: bool,
+}
+
+pub(crate) fn enabled_adapters() -> EnabledAdapters {
+    if let Ok(raw) = std::env::var("AWR_RUST_ADAPTERS") {
+        let t = raw.trim().to_ascii_lowercase();
+        if !t.is_empty() {
+            if t == "all" || t == "*" {
+                return EnabledAdapters { opencode: true };
+            }
+            let opencode = t.split(',').any(|p| p.trim() == "opencode");
+            return EnabledAdapters { opencode };
+        }
+    }
+    EnabledAdapters { opencode: true }
+}
+
+fn push_unique_dir(out: &mut Vec<String>, p: &Path) {
+    if let Ok(meta) = std::fs::metadata(p) {
+        if meta.is_dir() {
+            let s = p.to_string_lossy().into_owned();
+            if !out.iter().any(|x| x.eq_ignore_ascii_case(&s)) {
+                out.push(s);
+            }
+        }
+    }
+}
+
+fn push_unique_file(out: &mut Vec<String>, p: &Path) {
+    if let Ok(meta) = std::fs::metadata(p) {
+        if meta.is_file() {
+            let s = p.to_string_lossy().into_owned();
+            if !out.iter().any(|x| x.eq_ignore_ascii_case(&s)) {
+                out.push(s);
+            }
+        }
+    }
+}
+
+fn user_home_dirs() -> Vec<PathBuf> {
+    let mut homes: Vec<PathBuf> = Vec::new();
+    for key in ["USERPROFILE", "HOME"] {
+        if let Ok(v) = std::env::var(key) {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                let pb = PathBuf::from(trimmed);
+                if !homes.iter().any(|x| x == &pb) {
+                    homes.push(pb);
+                }
+            }
+        }
+    }
+    homes
+}
+
+pub(crate) fn discover_local_homes() -> DiscoveredHomes {
+    let mut out = DiscoveredHomes::default();
+    let homes = user_home_dirs();
+    let enabled = enabled_adapters();
+
+    if enabled.opencode {
+        if let Ok(v) = std::env::var("OPENCODE_DATA_DIR") {
+            if !v.trim().is_empty() {
+                push_unique_file(
+                    &mut out.opencode_dbs,
+                    &Path::new(v.trim()).join("opencode.db"),
+                );
+            }
+        }
+        if let Ok(v) = std::env::var("XDG_DATA_HOME") {
+            if !v.trim().is_empty() {
+                push_unique_file(
+                    &mut out.opencode_dbs,
+                    &Path::new(v.trim()).join("opencode").join("opencode.db"),
+                );
+            }
+        }
+        for h in &homes {
+            push_unique_file(
+                &mut out.opencode_dbs,
+                &h.join(".local")
+                    .join("share")
+                    .join("opencode")
+                    .join("opencode.db"),
+            );
+        }
+        if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+            if !local_app.trim().is_empty() {
+                push_unique_file(
+                    &mut out.opencode_dbs,
+                    &Path::new(local_app.trim())
+                        .join("opencode")
+                        .join("opencode.db"),
+                );
+            }
+        }
+    }
+
+    for db in &out.opencode_dbs {
+        if let Some(parent) = Path::new(db).parent() {
+            push_unique_dir(&mut out.watch_dirs, parent);
+        }
+    }
+    if enabled.opencode {
+        if let Some(spool) = opencode_spool_path() {
+            if let Some(parent) = spool.parent() {
+                push_unique_dir(&mut out.watch_dirs, parent);
+            }
+        }
+    }
+
+    out
+}
+
+pub(crate) fn workspace_basename(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let last = trimmed.rsplit(['/', '\\']).next().unwrap_or("");
+    sanitize_title_candidate(last)
+}
+
+pub(crate) fn sanitize_title_candidate(raw: &str) -> Option<String> {
+    let redacted = crate::redact_secrets_str(raw);
+    let mut out = String::new();
+    let mut prev_space = false;
+    for ch in redacted.chars() {
+        if ch.is_control() {
+            if !prev_space && !out.is_empty() {
+                out.push(' ');
+                prev_space = true;
+            }
+            continue;
+        }
+        if out.chars().count() >= 64 {
+            break;
+        }
+        out.push(ch);
+        prev_space = ch == ' ';
+    }
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    if upper.contains("CANARY_")
+        || upper.contains("SECRET")
+        || upper.contains("PASSWORD")
+        || upper.contains("TOKEN=")
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn epoch_to_iso_ms(raw: i64) -> String {
+    let ms = if raw.abs() < 100_000_000_000 {
+        raw.saturating_mul(1000)
+    } else {
+        raw
+    };
+    format_iso_ms(ms)
+}
+
+type GitRepoFileMap = HashMap<String, (i64, i64, bool, i64)>;
+type GitRootSessions = (String, String, Vec<(String, bool)>);
+
+#[derive(Default)]
+pub(crate) struct MultiTailRegistry {
+    pub opencode_cursors: HashMap<String, i64>,
+    pub opencode_db_stamps: HashMap<String, (u64, u128, u64, u128)>,
+    pub opencode_db_min_ms: i64,
+    pub opencode_spool_offset: u64,
+    pub opencode_spool_started: HashSet<String>,
+    pub git_snapshots: HashMap<String, (i64, String)>,
+    pub git_repo_files: HashMap<String, GitRepoFileMap>,
+    pub git_session_sigs: HashMap<String, String>,
+    pub adapter_stats: HashMap<String, IngestStats>,
+    pub active_adapters: HashSet<String>,
+}
+
+pub(crate) fn is_masked_shell_command(cmd: &str) -> bool {
+    let lower = cmd.to_ascii_lowercase();
+    lower.contains("|| true")
+        || lower.contains("||:")
+        || lower.contains("|| :")
+        || lower.contains("; true")
+        || lower.contains("; exit 0")
+        || lower.contains("&& true")
+}
+
+pub(crate) fn extract_test_runner(cmd: &str) -> Option<&'static str> {
+    let lower = cmd.to_ascii_lowercase();
+    let pairs = [
+        ("cargo nextest", "cargo nextest"),
+        ("cargo test", "cargo test"),
+        ("playwright", "playwright"),
+        ("vitest", "vitest"),
+        ("pytest", "pytest"),
+        ("py.test", "pytest"),
+        ("jest", "jest"),
+        ("mocha", "mocha"),
+        ("pnpm test", "pnpm test"),
+        ("bun test", "bun test"),
+        ("npm test", "npm test"),
+        ("npm run test", "npm test"),
+        ("yarn test", "yarn test"),
+        ("go test", "go test"),
+        ("dotnet test", "dotnet test"),
+        ("mvn test", "mvn test"),
+        ("gradle test", "gradle test"),
+        ("rspec", "rspec"),
+        ("phpunit", "phpunit"),
+        ("unittest", "unittest"),
+    ];
+    for (needle, label) in pairs {
+        if lower.contains(needle) {
+            return Some(label);
+        }
+    }
+    None
+}
+
+fn scan_number_before_word(lower: &str, words: &[&str]) -> Option<i64> {
+    let bytes = lower.as_bytes();
+    for word in words {
+        let mut search_from = 0usize;
+        while let Some(rel) = lower[search_from..].find(word) {
+            let idx = search_from + rel;
+            let after = idx + word.len();
+            let boundary_after = after >= bytes.len() || !bytes[after].is_ascii_alphanumeric();
+            if boundary_after && idx > 0 {
+                let mut p = idx;
+                while p > 0 && (bytes[p - 1] == b' ' || bytes[p - 1] == b':') {
+                    p -= 1;
+                }
+                let end = p;
+                while p > 0 && bytes[p - 1].is_ascii_digit() {
+                    p -= 1;
+                }
+                let boundary_before = p == 0 || !bytes[p - 1].is_ascii_alphanumeric();
+                if p < end && boundary_before {
+                    if let Ok(n) = lower[p..end].parse::<i64>() {
+                        if (0..=1_000_000).contains(&n) {
+                            return Some(n);
+                        }
+                    }
+                }
+            }
+            search_from = idx + word.len();
+        }
+    }
+    None
+}
+
+pub(crate) fn extract_check_counts(text: &str) -> (Option<i64>, Option<i64>, Option<i64>) {
+    let end = text.len().min(32768);
+    let mut safe_end = end;
+    while safe_end > 0 && !text.is_char_boundary(safe_end) {
+        safe_end -= 1;
+    }
+    let lower = text[..safe_end].to_ascii_lowercase();
+    let passed = scan_number_before_word(&lower, &["passed", "passing", "pass"]);
+    let failed = scan_number_before_word(&lower, &["failed", "failing", "fail"]);
+    let skipped = scan_number_before_word(&lower, &["skipped", "ignored", "pending"]);
+    (passed, failed, skipped)
+}
+
+fn collect_text_segments(v: &Value, out: &mut String, cap: usize) {
+    if out.len() >= cap {
+        return;
+    }
+    match v {
+        Value::String(s) => {
+            let rem = cap.saturating_sub(out.len());
+            if s.len() <= rem {
+                out.push_str(s);
+            } else {
+                let mut e = rem;
+                while e > 0 && !s.is_char_boundary(e) {
+                    e -= 1;
+                }
+                out.push_str(&s[..e]);
+            }
+            out.push('\n');
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                collect_text_segments(item, out, cap);
+                if out.len() >= cap {
+                    break;
+                }
+            }
+        }
+        Value::Object(map) => {
+            if let Some(t) = map.get("text").and_then(Value::as_str) {
+                collect_text_segments(&Value::String(t.to_string()), out, cap);
+            } else {
+                for k in ["stdout", "stderr", "output", "content"] {
+                    if let Some(sub) = map.get(k) {
+                        collect_text_segments(sub, out, cap);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn build_check_payload(
+    runner: &str,
+    result: &str,
+    exit_code: Option<i64>,
+    counts: (Option<i64>, Option<i64>, Option<i64>),
+) -> Value {
+    let mut map = serde_json::Map::new();
+    map.insert("runner".to_string(), Value::String(runner.to_string()));
+    map.insert("result".to_string(), Value::String(result.to_string()));
+    if let Some(ec) = exit_code {
+        map.insert("exit_code".to_string(), Value::Number(ec.into()));
+    }
+    if let Some(p) = counts.0 {
+        map.insert("passed".to_string(), Value::Number(p.into()));
+    }
+    if let Some(f) = counts.1 {
+        map.insert("failed".to_string(), Value::Number(f.into()));
+    }
+    if let Some(sk) = counts.2 {
+        map.insert("skipped".to_string(), Value::Number(sk.into()));
+    }
+    Value::Object(map)
+}
+
+fn opencode_caps() -> AdapterCapabilities {
+    AdapterCapabilities {
+        discovery: true,
+        session_identity: true,
+        workspace_association: true,
+        lifecycle: true,
+        file_changes: true,
+        check_evidence: true,
+        permission_wait: true,
+    }
+}
+
+pub(crate) fn capabilities_for_adapter(adapter_id: &str) -> AdapterCapabilities {
+    match adapter_id {
+        "opencode" => opencode_caps(),
+        _ => AdapterCapabilities {
+            discovery: false,
+            session_identity: false,
+            workspace_association: false,
+            lifecycle: false,
+            file_changes: false,
+            check_evidence: false,
+            permission_wait: false,
+        },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_generic_envelope(
+    adapter_id: &str,
+    source_kind: &str,
+    source_ref_hash: &str,
+    session_id: &str,
+    agent_version: Option<String>,
+    cursor: usize,
+    record_identity: &str,
+    observed_at: &str,
+    source_at: Option<String>,
+    provenance: &str,
+    event_type: &str,
+    payload: Value,
+) -> EventEnvelope {
+    let (clean_payload, redacted) = crate::sanitize_payload(&payload);
+    EventEnvelope {
+        event_id: sha256_hex(&format!(
+            "{adapter_id}{source_ref_hash}{cursor}{record_identity}"
+        )),
+        schema_version: Some(json!(1)),
+        source: EventSource {
+            adapter_id: adapter_id.to_string(),
+            adapter_version: ADAPTER_VERSION.to_string(),
+            agent_version,
+            source_kind: source_kind.to_string(),
+            source_ref_hash: source_ref_hash.to_string(),
+        },
+        session_id: session_id.to_string(),
+        observed_at: observed_at.to_string(),
+        source_at,
+        provenance: provenance.to_string(),
+        event_type: event_type.to_string(),
+        payload_hash: payload_hash(&clean_payload),
+        payload: clean_payload,
+        redaction_state: if redacted {
+            "redacted".to_string()
+        } else {
+            "no-sensitive-fields".to_string()
+        },
+    }
+}
+
+#[cfg(feature = "sqlite")]
+fn sqlite_table_columns(conn: &rusqlite::Connection, table: &str) -> HashSet<String> {
+    let mut cols = HashSet::new();
+    let sql = format!("PRAGMA table_info({table})");
+    if let Ok(mut stmt) = conn.prepare(&sql) {
+        if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(1)) {
+            for r in rows.flatten() {
+                cols.insert(r);
+            }
+        }
+    }
+    cols
+}
+
+fn file_stamp(p: &Path) -> (u64, u128) {
+    match std::fs::metadata(p) {
+        Ok(m) => {
+            let ns = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            (m.len(), ns)
+        }
+        Err(_) => (0, 0),
+    }
+}
+
+fn ingest_opencode_dbs(
+    journal: &Journal,
+    dbs: &[String],
+    reg: &mut MultiTailRegistry,
+) -> IngestStats {
+    let started = std::time::Instant::now();
+    let started_at = now_iso();
+    let mut stats = IngestStats {
+        files_discovered: dbs.len(),
+        files_processed: 0,
+        files_capped: 0,
+        events_parsed: 0,
+        events_inserted: 0,
+        events_duplicates: 0,
+        sessions_seen: 0,
+        errors: 0,
+        error_messages: Vec::new(),
+        truncated: false,
+        started_at: started_at.clone(),
+        finished_at: started_at,
+        duration_ms: 0,
+    };
+
+    #[cfg(feature = "sqlite")]
+    {
+        use rusqlite::OpenFlags;
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        if reg.opencode_db_min_ms == 0 {
+            reg.opencode_db_min_ms = now_ms - 120_000;
+        }
+        let mut sids: HashSet<String> = HashSet::new();
+        for db_path in dbs {
+            let (dl, dm) = file_stamp(Path::new(db_path));
+            let wal_path = format!("{db_path}-wal");
+            let (wl, wm) = file_stamp(Path::new(&wal_path));
+            let stamp = (dl, dm, wl, wm);
+            if reg.opencode_db_stamps.get(db_path) == Some(&stamp) {
+                stats.files_processed += 1;
+                continue;
+            }
+            let conn = match rusqlite::Connection::open_with_flags(
+                db_path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            ) {
+                Ok(c) => c,
+                Err(e) => {
+                    stats.errors += 1;
+                    if stats.error_messages.len() < 10 {
+                        stats
+                            .error_messages
+                            .push(format!("opencode db open failed: {e}"));
+                    }
+                    continue;
+                }
+            };
+            let _ = conn.execute_batch(
+                "PRAGMA busy_timeout=1000; PRAGMA query_only=ON; PRAGMA cache_size=-512; PRAGMA mmap_size=0; PRAGMA temp_store=MEMORY;",
+            );
+            let sref = sha256_hex(&format!("opencode:{db_path}"));
+            reconcile_opencode_v2_sessions(
+                journal, &conn, &sref, db_path, reg, &mut stats, &mut sids,
+            );
+
+            let sess_cols = sqlite_table_columns(&conn, "session");
+            if !sess_cols.contains("id") || !sess_cols.contains("time_updated") {
+                prune_hash_map(&mut reg.opencode_db_stamps, 64);
+                reg.opencode_db_stamps.insert(db_path.clone(), stamp);
+                continue;
+            }
+            stats.files_processed += 1;
+            let sel_dir = if sess_cols.contains("directory") {
+                "COALESCE(directory, '')"
+            } else {
+                "''"
+            };
+            let sel_title = if sess_cols.contains("title") {
+                "COALESCE(title, '')"
+            } else {
+                "''"
+            };
+            let sel_ver = if sess_cols.contains("version") {
+                "COALESCE(version, '')"
+            } else {
+                "''"
+            };
+            let sel_created = if sess_cols.contains("time_created") {
+                "COALESCE(time_created, time_updated)"
+            } else {
+                "time_updated"
+            };
+            let sel_archived = if sess_cols.contains("time_archived") {
+                "time_archived"
+            } else {
+                "NULL"
+            };
+            let sel_diffs = if sess_cols.contains("summary_diffs") {
+                "summary_diffs"
+            } else {
+                "NULL"
+            };
+
+            let sql = format!(
+                "SELECT id, {sel_dir}, {sel_title}, {sel_ver}, {sel_created}, time_updated, {sel_archived}, {sel_diffs} FROM session ORDER BY time_updated DESC LIMIT {OPENCODE_SESSION_LIMIT}"
+            );
+            let mut stmt = match conn.prepare(&sql) {
+                Ok(s) => s,
+                Err(e) => {
+                    stats.errors += 1;
+                    if stats.error_messages.len() < 10 {
+                        stats
+                            .error_messages
+                            .push(format!("opencode query failed: {e}"));
+                    }
+                    continue;
+                }
+            };
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, Option<i64>>(6)?,
+                    r.get::<_, Option<String>>(7)?,
+                ))
+            });
+            let Ok(iter) = rows else { continue };
+
+            let part_cols = sqlite_table_columns(&conn, "part");
+            let has_parts = part_cols.contains("session_id")
+                && part_cols.contains("data")
+                && part_cols.contains("time_created");
+            let perm_cols = sqlite_table_columns(&conn, "permission");
+            let has_perms = perm_cols.contains("id") && perm_cols.contains("time_updated");
+            let pending_perm = if has_perms {
+                let max_perm_ts: i64 = conn
+                    .query_row(
+                        "SELECT COALESCE(MAX(time_updated), 0) FROM permission",
+                        [],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .unwrap_or(0);
+                let norm_perm = if max_perm_ts > 0 && max_perm_ts.abs() < 100_000_000_000 {
+                    max_perm_ts.saturating_mul(1000)
+                } else {
+                    max_perm_ts
+                };
+                norm_perm > 0
+                    && norm_perm >= reg.opencode_db_min_ms
+                    && (now_ms - norm_perm).abs() < 300_000
+            } else {
+                false
+            };
+
+            for row in iter.flatten() {
+                let (
+                    raw_id,
+                    dir,
+                    raw_title,
+                    version,
+                    created_ts,
+                    updated_ts,
+                    archived_ts,
+                    diffs_json,
+                ) = row;
+                let norm_updated = if updated_ts.abs() < 100_000_000_000 {
+                    updated_ts.saturating_mul(1000)
+                } else {
+                    updated_ts
+                };
+                let cursor_key = format!("{db_path}::{raw_id}");
+                if norm_updated < reg.opencode_db_min_ms {
+                    insert_cursor(&mut reg.opencode_cursors, cursor_key, norm_updated);
+                    continue;
+                }
+                if reg.opencode_spool_started.contains(&raw_id) {
+                    sync_opencode_db_meta(&conn, &raw_id, &raw_id);
+                    insert_cursor(&mut reg.opencode_cursors, cursor_key, norm_updated);
+                    continue;
+                }
+                let prev_cursor = reg.opencode_cursors.get(&cursor_key).copied().unwrap_or(0);
+                if norm_updated <= prev_cursor {
+                    continue;
+                }
+                let sid = truncated_sha256_hex(&format!("{sref}{raw_id}"));
+                let cutoff = journal.dismissed_cutoff_ms(&sid);
+                if norm_updated <= cutoff {
+                    insert_cursor(&mut reg.opencode_cursors, cursor_key, norm_updated);
+                    continue;
+                }
+                sids.insert(sid.clone());
+                let agent_ver = non_empty_str(&version);
+                let created_iso = epoch_to_iso_ms(created_ts);
+                let updated_iso = epoch_to_iso_ms(updated_ts);
+
+                let display_title =
+                    sanitize_title_candidate(&raw_title).or_else(|| workspace_basename(&dir));
+                if let Some(t) = display_title {
+                    journal.set_session_title(&sid, &t);
+                }
+                if !dir.trim().is_empty() {
+                    journal.set_session_workspace(&sid, &dir);
+                }
+
+                let mut events: Vec<EventEnvelope> = Vec::new();
+                let mut started_map = serde_json::Map::new();
+                if !dir.trim().is_empty() {
+                    started_map.insert(
+                        "workspace_label_hash".to_string(),
+                        Value::String(derive_workspace_label_hash(&dir)),
+                    );
+                }
+                events.push(make_generic_envelope(
+                    "opencode",
+                    "sqlite",
+                    &sref,
+                    &sid,
+                    agent_ver.clone(),
+                    0,
+                    &format!("oc_start:{raw_id}"),
+                    &created_iso,
+                    Some(created_iso.clone()),
+                    "P",
+                    "session.started",
+                    Value::Object(started_map),
+                ));
+                events.push(make_generic_envelope(
+                    "opencode",
+                    "sqlite",
+                    &sref,
+                    &sid,
+                    agent_ver.clone(),
+                    1,
+                    &format!("oc_health:{raw_id}"),
+                    &created_iso,
+                    Some(created_iso.clone()),
+                    "P",
+                    "source.health_changed",
+                    json!({"health": "healthy"}),
+                ));
+
+                let mut changed_paths: Vec<String> = Vec::new();
+                let mut latest_change_ts: Option<i64> = None;
+                if let Some(dj) = diffs_json {
+                    if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&dj) {
+                        for entry in arr {
+                            if changed_paths.len() >= MAX_PATHS_PER_CHANGE {
+                                break;
+                            }
+                            if let Some(fp) = entry
+                                .get("file")
+                                .or_else(|| entry.get("path"))
+                                .and_then(Value::as_str)
+                                .and_then(valid_path_str)
+                            {
+                                if !changed_paths.contains(&fp) {
+                                    changed_paths.push(fp);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if has_parts {
+                    if let Ok(mut pstmt) = conn.prepare(
+                        "SELECT id, time_created, data FROM part WHERE session_id = ?1 ORDER BY time_created ASC LIMIT ?2",
+                    ) {
+                        if let Ok(prows) = pstmt.query_map(
+                            rusqlite::params![raw_id, OPENCODE_PART_LIMIT_PER_SESSION as i64],
+                            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?)),
+                        ) {
+                            for (pidx, prow) in prows.flatten().enumerate() {
+                                let (pid, pts, pdata) = prow;
+                                let Ok(Value::Object(po)) = serde_json::from_str::<Value>(&pdata) else {
+                                    continue;
+                                };
+                                let ptype = po.get("type").and_then(Value::as_str).unwrap_or("");
+                                let piso = epoch_to_iso_ms(pts);
+                                if ptype == "patch" {
+                                    if let Some(Value::Array(files)) = po.get("files") {
+                                        for f in files {
+                                            if changed_paths.len() >= MAX_PATHS_PER_CHANGE {
+                                                break;
+                                            }
+                                            if let Some(fp) = f.as_str().and_then(valid_path_str) {
+                                                if !changed_paths.contains(&fp) {
+                                                    changed_paths.push(fp);
+                                                }
+                                                latest_change_ts = Some(latest_change_ts.map(|m| m.max(pts)).unwrap_or(pts));
+                                            }
+                                        }
+                                    }
+                                } else if ptype == "tool" {
+                                    let tool_name = po.get("tool").and_then(Value::as_str).unwrap_or("");
+                                    if let Some(st) = po.get("state").and_then(Value::as_object) {
+                                        let status = st.get("status").and_then(Value::as_str).unwrap_or("");
+                                        if matches!(tool_name, "edit" | "write" | "patch" | "multiedit") && status == "completed" {
+                                            if let Some(fp) = st
+                                                .get("input")
+                                                .and_then(|i| i.get("filePath").or_else(|| i.get("file_path")).or_else(|| i.get("path")))
+                                                .and_then(Value::as_str)
+                                                .and_then(valid_path_str)
+                                            {
+                                                if !changed_paths.contains(&fp) && changed_paths.len() < MAX_PATHS_PER_CHANGE {
+                                                    changed_paths.push(fp);
+                                                }
+                                                latest_change_ts = Some(latest_change_ts.map(|m| m.max(pts)).unwrap_or(pts));
+                                            }
+                                        } else if tool_name == "bash" && matches!(status, "completed" | "error") {
+                                            let meta_exit = st
+                                                .get("metadata")
+                                                .and_then(|m| m.get("exit").or_else(|| m.get("exitCode")))
+                                                .and_then(Value::as_i64);
+                                            if let Some(code) = meta_exit {
+                                                let cmd = st
+                                                    .get("input")
+                                                    .and_then(|i| i.get("command").or_else(|| i.get("cmd")))
+                                                    .and_then(Value::as_str)
+                                                    .unwrap_or("");
+                                                if let Some(runner) = extract_test_runner(cmd) {
+                                                    if !is_masked_shell_command(cmd) {
+                                                let mut out_text = String::new();
+                                                if let Some(ov) = st.get("output") {
+                                                    collect_text_segments(ov, &mut out_text, 32768);
+                                                }
+                                                if let Some(mo) = st.get("metadata").and_then(|m| m.get("output")) {
+                                                    collect_text_segments(mo, &mut out_text, 32768);
+                                                }
+                                                let counts = extract_check_counts(&out_text);
+                                                let res = if code == 0 && status != "error" && counts.1.unwrap_or(0) == 0 { "passed" } else { "failed" };
+                                                let chk_payload = build_check_payload(runner, res, Some(code), counts);
+                                                events.push(make_generic_envelope(
+                                                    "opencode",
+                                                    "sqlite",
+                                                    &sref,
+                                                    &sid,
+                                                    agent_ver.clone(),
+                                                    100 + pidx,
+                                                    &format!("oc_chk:{pid}"),
+                                                    &piso,
+                                                    Some(piso.clone()),
+                                                    "A",
+                                                    "check.result_reported",
+                                                    chk_payload,
+                                                ));
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                sync_opencode_db_meta(&conn, &raw_id, &sid);
+
+                if !changed_paths.is_empty() {
+                    let chg_iso = epoch_to_iso_ms(latest_change_ts.unwrap_or(created_ts));
+                    events.push(make_generic_envelope(
+                        "opencode",
+                        "sqlite",
+                        &sref,
+                        &sid,
+                        agent_ver.clone(),
+                        9000,
+                        &format!("oc_chg:{raw_id}:{norm_updated}"),
+                        &chg_iso,
+                        Some(chg_iso.clone()),
+                        "P",
+                        "workspace.change_observed",
+                        json!({"paths": changed_paths, "change_kind": "modified"}),
+                    ));
+                }
+
+                if pending_perm && (now_ms - norm_updated).abs() < 300_000 {
+                    events.push(make_generic_envelope(
+                        "opencode",
+                        "sqlite",
+                        &sref,
+                        &sid,
+                        agent_ver.clone(),
+                        9500,
+                        &format!("oc_wait:{raw_id}:{norm_updated}"),
+                        &updated_iso,
+                        Some(updated_iso.clone()),
+                        "I",
+                        "session.waiting_reported",
+                        json!({"reason": "opencode_permission_row"}),
+                    ));
+                } else if archived_ts.is_some() {
+                    events.push(make_generic_envelope(
+                        "opencode",
+                        "sqlite",
+                        &sref,
+                        &sid,
+                        agent_ver.clone(),
+                        9500,
+                        &format!("oc_done:{raw_id}:{norm_updated}"),
+                        &updated_iso,
+                        Some(updated_iso.clone()),
+                        "P",
+                        "session.finished_reported",
+                        json!({}),
+                    ));
+                } else {
+                    events.push(make_generic_envelope(
+                        "opencode",
+                        "sqlite",
+                        &sref,
+                        &sid,
+                        agent_ver.clone(),
+                        9500,
+                        &format!("oc_act:{raw_id}:{norm_updated}"),
+                        &updated_iso,
+                        Some(updated_iso.clone()),
+                        "P",
+                        "session.activity_observed",
+                        json!({}),
+                    ));
+                }
+
+                stats.events_parsed += events.len();
+                let outcome = journal.append_envelopes(&events);
+                stats.events_inserted += outcome.inserted;
+                stats.events_duplicates += outcome.duplicates;
+                insert_cursor(&mut reg.opencode_cursors, cursor_key, norm_updated);
+            }
+            prune_hash_map(&mut reg.opencode_db_stamps, 64);
+            reg.opencode_db_stamps.insert(db_path.clone(), stamp);
+        }
+        stats.sessions_seen = sids.len();
+        if stats.files_processed > 0 || !dbs.is_empty() {
+            reg.active_adapters.insert("opencode".to_string());
+        }
+    }
+
+    stats.finished_at = now_iso();
+    stats.duration_ms = started.elapsed().as_millis() as i64;
+    stats
+}
+
+#[cfg(feature = "sqlite")]
+fn norm_epoch_ms(ts: i64) -> i64 {
+    if ts > 0 && ts.abs() < 100_000_000_000 {
+        ts.saturating_mul(1000)
+    } else {
+        ts
+    }
+}
+
+#[cfg(feature = "sqlite")]
+fn reconcile_opencode_v2_sessions(
+    journal: &Journal,
+    conn: &rusqlite::Connection,
+    sref: &str,
+    db_path: &str,
+    reg: &mut MultiTailRegistry,
+    stats: &mut IngestStats,
+    sids: &mut HashSet<String>,
+) {
+    let v2_cols = sqlite_table_columns(conn, "session_v2");
+    if !v2_cols.contains("id") || !v2_cols.contains("time_updated") {
+        return;
+    }
+    let sel_dir = if v2_cols.contains("directory") {
+        "COALESCE(directory, '')"
+    } else {
+        "''"
+    };
+    let sel_title = if v2_cols.contains("title") {
+        "COALESCE(title, '')"
+    } else {
+        "''"
+    };
+    let sel_ver = if v2_cols.contains("version") {
+        "COALESCE(version, '')"
+    } else {
+        "''"
+    };
+    let sel_created = if v2_cols.contains("time_created") {
+        "COALESCE(time_created, time_updated)"
+    } else {
+        "time_updated"
+    };
+    let sel_busy = if v2_cols.contains("time_busy") {
+        "time_busy"
+    } else {
+        "NULL"
+    };
+    let sel_idle = if v2_cols.contains("time_idle") {
+        "time_idle"
+    } else {
+        "NULL"
+    };
+    let sel_outcome = if v2_cols.contains("idle_outcome") {
+        "idle_outcome"
+    } else {
+        "NULL"
+    };
+    let sel_archived = if v2_cols.contains("time_archived") {
+        "time_archived"
+    } else {
+        "NULL"
+    };
+    let sel_compacting = if v2_cols.contains("time_compacting") {
+        "time_compacting"
+    } else {
+        "NULL"
+    };
+    let sel_parent = if v2_cols.contains("parent_id") {
+        "parent_id"
+    } else {
+        "NULL"
+    };
+    let sel_model = if v2_cols.contains("model") {
+        "model"
+    } else {
+        "NULL"
+    };
+    let sel_tin = if v2_cols.contains("tokens_input") {
+        "COALESCE(tokens_input, 0)"
+    } else {
+        "0"
+    };
+    let sel_tout = if v2_cols.contains("tokens_output") {
+        "COALESCE(tokens_output, 0)"
+    } else {
+        "0"
+    };
+
+    let sql = format!(
+        "SELECT id, {sel_dir}, {sel_title}, {sel_ver}, {sel_created}, time_updated, {sel_busy}, {sel_idle}, {sel_outcome}, {sel_archived}, {sel_compacting}, {sel_parent}, {sel_model}, ({sel_tin} + {sel_tout}) FROM session_v2 ORDER BY time_updated DESC LIMIT {OPENCODE_SESSION_LIMIT}"
+    );
+    let Ok(mut stmt) = conn.prepare(&sql) else {
+        return;
+    };
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, i64>(4)?,
+            r.get::<_, i64>(5)?,
+            r.get::<_, Option<i64>>(6)?,
+            r.get::<_, Option<i64>>(7)?,
+            r.get::<_, Option<String>>(8)?,
+            r.get::<_, Option<i64>>(9)?,
+            r.get::<_, Option<i64>>(10)?,
+            r.get::<_, Option<String>>(11)?,
+            r.get::<_, Option<String>>(12)?,
+            r.get::<_, i64>(13)?,
+        ))
+    });
+    let Ok(iter) = rows else { return };
+
+    for row in iter.flatten() {
+        let (
+            raw_id,
+            dir,
+            raw_title,
+            version,
+            created_ts,
+            updated_ts,
+            busy_ts,
+            idle_ts,
+            idle_outcome,
+            archived_ts,
+            compacting_ts,
+            parent_id,
+            model_id,
+            total_tokens,
+        ) = row;
+        let norm_updated = norm_epoch_ms(updated_ts);
+        let norm_busy = busy_ts.map(norm_epoch_ms).unwrap_or(0);
+        let norm_idle = idle_ts.map(norm_epoch_ms).unwrap_or(0);
+        let state_cursor = norm_updated.max(norm_busy).max(norm_idle);
+        let cursor_key = format!("{db_path}::v2::{raw_id}");
+        let prev_cursor = reg.opencode_cursors.get(&cursor_key).copied().unwrap_or(0);
+
+        let proj_opt = journal.cached_projection(&raw_id).ok().flatten();
+        let in_spool = reg.opencode_spool_started.contains(&raw_id);
+        let recent = norm_updated >= reg.opencode_db_min_ms;
+        if proj_opt.is_none() && !in_spool && !recent {
+            insert_cursor(&mut reg.opencode_cursors, cursor_key, norm_updated);
+            continue;
+        }
+        if norm_updated <= journal.dismissed_cutoff_ms(&raw_id) {
+            insert_cursor(&mut reg.opencode_cursors, cursor_key, norm_updated);
+            continue;
+        }
+        sids.insert(raw_id.clone());
+
+        let is_idle_in_db = archived_ts.is_some() || (norm_idle > 0 && norm_idle >= norm_busy);
+        let outcome_str = idle_outcome
+            .as_deref()
+            .unwrap_or("succeeded")
+            .trim()
+            .to_ascii_lowercase();
+        let is_idle_proj = proj_opt
+            .as_ref()
+            .map(|p| {
+                matches!(
+                    p.lifecycle.as_str(),
+                    "active" | "waiting_reported" | "unknown"
+                )
+            })
+            .unwrap_or(false);
+
+        if let Ok(mut mmap) = crate::opencode_meta_map().lock() {
+            let meta = mmap.entry(raw_id.clone()).or_default();
+            meta.last_touched_ms = meta_now_ms();
+            if let Some(pid) = parent_id.as_deref().filter(|s| !s.is_empty()) {
+                if meta.parent_session_id.as_deref() != Some(pid) {
+                    meta.parent_session_id = Some(pid.to_string());
+                }
+            }
+            if let Some(mid) = model_id
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| clip_clean_chars(s, 48))
+            {
+                if meta.model_label.as_deref() != Some(mid.as_str()) {
+                    meta.model_label = Some(mid);
+                }
+            }
+            if total_tokens > 0 {
+                meta.context_tokens = Some(total_tokens);
+            }
+            if compacting_ts.is_some() && !is_idle_in_db {
+                meta.sub_state = Some("compacting".to_string());
+            } else if is_idle_in_db {
+                meta.waiting_kind = None;
+                meta.waiting_detail = None;
+                meta.current_action_label = None;
+                meta.current_action_detail = None;
+                meta.sub_state = match outcome_str.as_str() {
+                    "failed" => Some("failed".to_string()),
+                    "interrupted" => Some("interrupted".to_string()),
+                    _ => None,
+                };
+            } else if is_idle_proj {
+                // Idle -> active transition observed in the DB.
+                meta.waiting_kind = None;
+                meta.waiting_detail = None;
+                meta.sub_state = None;
+            }
+            prune_opencode_meta(&mut mmap, &raw_id);
+        }
+
+        if state_cursor <= prev_cursor && !(is_idle_in_db && is_idle_proj) {
+            continue;
+        }
+
+        if let Some(t) = sanitize_title_candidate(&raw_title).or_else(|| workspace_basename(&dir)) {
+            journal.set_session_title(&raw_id, &t);
+        }
+        if !dir.trim().is_empty() {
+            journal.set_session_workspace(&raw_id, &dir);
+        }
+
+        let mut events: Vec<EventEnvelope> = Vec::new();
+        let agent_ver = non_empty_str(&version);
+        if proj_opt.is_none() {
+            let created_iso = epoch_to_iso_ms(norm_epoch_ms(created_ts));
+            let mut started_map = serde_json::Map::new();
+            if !dir.trim().is_empty() {
+                started_map.insert(
+                    "workspace_label_hash".to_string(),
+                    Value::String(derive_workspace_label_hash(&dir)),
+                );
+            }
+            events.push(make_generic_envelope(
+                "opencode",
+                "sqlite_v2",
+                sref,
+                &raw_id,
+                agent_ver.clone(),
+                0,
+                &format!("oc_v2_start:{raw_id}"),
+                &created_iso,
+                Some(created_iso.clone()),
+                "P",
+                "session.started",
+                Value::Object(started_map),
+            ));
+        }
+
+        if is_idle_in_db {
+            let needs_finish = proj_opt
+                .as_ref()
+                .map(|p| {
+                    matches!(
+                        p.lifecycle.as_str(),
+                        "active" | "waiting_reported" | "unknown"
+                    )
+                })
+                .unwrap_or(true);
+            if needs_finish {
+                let fin_ms = if norm_idle > 0 {
+                    norm_idle
+                } else {
+                    norm_updated
+                };
+                let fin_iso = epoch_to_iso_ms(fin_ms);
+                let payload = match outcome_str.as_str() {
+                    "failed" => json!({"failed": true, "outcome": "failed"}),
+                    "interrupted" => json!({"outcome": "interrupted"}),
+                    _ => json!({"outcome": "succeeded"}),
+                };
+                events.push(make_generic_envelope(
+                    "opencode",
+                    "sqlite_v2",
+                    sref,
+                    &raw_id,
+                    agent_ver,
+                    9500,
+                    &format!("oc_v2_idle:{raw_id}:{fin_ms}"),
+                    &fin_iso,
+                    Some(fin_iso.clone()),
+                    "P",
+                    "session.finished_reported",
+                    payload,
+                ));
+            }
+        } else if norm_busy > 0 && recent {
+            // Emit activity whenever a busy session advances (including idle -> active
+            // transitions or a re-activated existing projection).
+            let busy_iso = epoch_to_iso_ms(norm_busy.max(norm_updated));
+            events.push(make_generic_envelope(
+                "opencode",
+                "sqlite_v2",
+                sref,
+                &raw_id,
+                agent_ver,
+                9500,
+                &format!("oc_v2_busy:{raw_id}:{}", norm_busy.max(norm_updated)),
+                &busy_iso,
+                Some(busy_iso.clone()),
+                "P",
+                "session.activity_observed",
+                json!({}),
+            ));
+        }
+
+        if !events.is_empty() {
+            stats.events_parsed += events.len();
+            let outcome = journal.append_envelopes(&events);
+            stats.events_inserted += outcome.inserted;
+            stats.events_duplicates += outcome.duplicates;
+        }
+        insert_cursor(&mut reg.opencode_cursors, cursor_key, state_cursor);
+    }
+}
+
+fn insert_cursor(map: &mut HashMap<String, i64>, key: String, value: i64) {
+    if map.len() >= 2048 && !map.contains_key(&key) {
+        prune_i64_map(map, 1024);
+    }
+    map.insert(key, value);
+}
+
+fn prune_i64_map(map: &mut HashMap<String, i64>, keep: usize) {
+    if map.len() <= keep {
+        return;
+    }
+    let mut items: Vec<(i64, String)> = map.iter().map(|(k, v)| (*v, k.clone())).collect();
+    items.sort_by_key(|a| std::cmp::Reverse(a.0));
+    let drop: HashSet<String> = items.into_iter().skip(keep).map(|(_, k)| k).collect();
+    map.retain(|k, _| !drop.contains(k));
+}
+
+fn prune_hash_map<T>(map: &mut HashMap<String, T>, keep: usize) {
+    if map.len() <= keep {
+        return;
+    }
+    // Once over the cap, drop half to keep amortized cost low.
+    let target = keep / 2;
+    let keys: Vec<String> = map
+        .keys()
+        .take(map.len().saturating_sub(target))
+        .cloned()
+        .collect();
+    for k in keys {
+        map.remove(&k);
+    }
+}
+
+fn find_git_root(dir: &Path) -> Option<PathBuf> {
+    let dir_str = dir.to_string_lossy().into_owned();
+    if let Some((0, out)) = run_git_bounded(&dir_str, &["rev-parse", "--show-toplevel"], 400) {
+        let top = out.trim();
+        if !top.is_empty() {
+            return Some(PathBuf::from(top));
+        }
+    }
+    let mut cur = dir.to_path_buf();
+    for _ in 0..4 {
+        if cur.join(".git").exists() {
+            return Some(cur);
+        }
+        if !cur.pop() {
+            break;
+        }
+    }
+    None
+}
+
+fn git_index_stamp_ms(root: &Path) -> i64 {
+    let mut best = 0i64;
+    for rel in [".git/index", ".git/HEAD"] {
+        if let Ok(m) = std::fs::metadata(root.join(rel)) {
+            if let Ok(t) = m.modified() {
+                if let Ok(d) = t.duration_since(std::time::UNIX_EPOCH) {
+                    best = best.max(d.as_millis() as i64);
+                }
+            }
+        }
+    }
+    best
+}
+
+fn parse_git_porcelain(raw: &str) -> Vec<String> {
+    let mut paths: Vec<String> = Vec::new();
+    for line in raw.lines() {
+        if line.len() < 4 || paths.len() >= MAX_PATHS_PER_CHANGE {
+            continue;
+        }
+        let mut p = line[3..].trim();
+        if let Some(pos) = p.rfind(" -> ") {
+            p = p[pos + 4..].trim();
+        }
+        p = p.trim_matches('"');
+        if let Some(vp) = valid_path_str(p) {
+            if !paths.contains(&vp) {
+                paths.push(vp);
+            }
+        }
+    }
+    paths.sort();
+    paths
+}
+
+fn max_dirty_mtime_ms(root: &Path, paths: &[String]) -> i64 {
+    let mut best = 0i64;
+    for p in paths.iter().take(32) {
+        if let Ok(m) = std::fs::metadata(root.join(p)) {
+            if let Ok(t) = m.modified() {
+                if let Ok(d) = t.duration_since(std::time::UNIX_EPOCH) {
+                    best = best.max(d.as_millis() as i64);
+                }
+            }
+        }
+    }
+    best
+}
+
+fn trusted_git_exe() -> Option<PathBuf> {
+    static GIT: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    GIT.get_or_init(|| {
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        for var in ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"] {
+            if let Ok(base) = std::env::var(var) {
+                let b = Path::new(base.trim());
+                if b.is_absolute() {
+                    candidates.push(b.join("Git").join("cmd").join("git.exe"));
+                    candidates.push(b.join("Git").join("bin").join("git.exe"));
+                }
+            }
+        }
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            let b = Path::new(local.trim());
+            if b.is_absolute() {
+                candidates.push(b.join("Programs").join("Git").join("cmd").join("git.exe"));
+            }
+        }
+        candidates
+            .into_iter()
+            .find(|p| p.is_absolute() && p.is_file())
+    })
+    .clone()
+}
+
+fn run_git_bounded(root: &str, args: &[&str], timeout_ms: u64) -> Option<(i32, String)> {
+    use std::os::windows::process::CommandExt;
+    let git_exe = trusted_git_exe()?;
+    let mut cmd = std::process::Command::new(git_exe);
+    // Global hardening flags: ignore repo/user fsmonitor hooks and any configured attributes.
+    cmd.arg("-c")
+        .arg("core.fsmonitor=false")
+        .arg("-c")
+        .arg("core.hooksPath=NUL")
+        .arg("--no-optional-locks")
+        .arg("-C")
+        .arg(root);
+    if args.first() == Some(&"diff") {
+        cmd.arg(args[0]).arg("--no-ext-diff").arg("--no-textconv");
+        for a in &args[1..] {
+            cmd.arg(a);
+        }
+    } else {
+        for a in args {
+            cmd.arg(a);
+        }
+    }
+    // Do not inherit attacker-controlled GIT_* variables or PATH from the environment.
+    cmd.env_clear();
+    for key in ["SystemRoot", "WINDIR", "TEMP", "TMP", "USERPROFILE", "HOME"] {
+        if let Ok(v) = std::env::var(key) {
+            if !v.is_empty() {
+                cmd.env(key, v);
+            }
+        }
+    }
+    let sysroot = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+    let sys32 = Path::new(&sysroot).join("System32");
+    cmd.env(
+        "PATH",
+        format!("{};{}", sys32.display(), Path::new(&sysroot).display()),
+    );
+    cmd.env("LC_ALL", "C");
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(0x0800_0000);
+    let mut child = cmd.spawn().ok()?;
+    let stdout_pipe = child.stdout.take();
+    let reader_handle = std::thread::spawn(move || {
+        let mut buf = String::new();
+        if let Some(out) = stdout_pipe {
+            let _ = out.take(262_144).read_to_string(&mut buf);
+        }
+        buf
+    });
+    let start = std::time::Instant::now();
+    let mut exit_code: Option<i32> = None;
+    while start.elapsed() < std::time::Duration::from_millis(timeout_ms) {
+        if let Ok(Some(st)) = child.try_wait() {
+            exit_code = Some(st.code().unwrap_or(1));
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    if exit_code.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = reader_handle.join();
+        return None;
+    }
+    let raw = reader_handle.join().unwrap_or_default();
+    Some((exit_code.unwrap_or(1), raw))
+}
+
+fn parse_git_numstat(raw: &str) -> HashMap<String, (i64, i64, bool)> {
+    let mut map: HashMap<String, (i64, i64, bool)> = HashMap::new();
+    for line in raw.lines() {
+        let mut parts = line.splitn(3, '\t');
+        let Some(a_str) = parts.next() else { continue };
+        let Some(d_str) = parts.next() else { continue };
+        let Some(p_raw) = parts.next() else { continue };
+        let cleaned = p_raw.trim().trim_matches('"');
+        let Some(vp) = valid_path_str(cleaned) else {
+            continue;
+        };
+        if a_str.trim() == "-" || d_str.trim() == "-" {
+            map.insert(vp, (0, 0, true));
+            continue;
+        }
+        let added = a_str.trim().parse::<i64>().unwrap_or(0).max(0);
+        let deleted = d_str.trim().parse::<i64>().unwrap_or(0).max(0);
+        map.insert(vp, (added, deleted, false));
+    }
+    map
+}
+
+fn count_untracked_lines_bounded(path: &Path) -> (i64, bool) {
+    let Ok(f) = std::fs::File::open(path) else {
+        return (0, false);
+    };
+    let mut buf: Vec<u8> = Vec::with_capacity(8192);
+    let Ok(n) = f.take(65_536).read_to_end(&mut buf) else {
+        return (0, false);
+    };
+    if n == 0 {
+        return (0, false);
+    }
+    if buf[..n].contains(&0u8) {
+        return (0, true);
+    }
+    let mut lines = buf[..n].iter().filter(|&&b| b == b'\n').count() as i64;
+    if buf[n - 1] != b'\n' {
+        lines += 1;
+    }
+    (lines, false)
+}
+
+const EMPTY_TREE_HASH: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+fn build_git_diff_snapshot(
+    root: &Path,
+    root_str: &str,
+    paths: &[String],
+) -> Option<GitDiffSnapshot> {
+    let branch = match run_git_bounded(root_str, &["rev-parse", "--abbrev-ref", "HEAD"], 400) {
+        Some((0, out)) => {
+            let b = out.trim().to_string();
+            if b.is_empty() || b == "HEAD" {
+                run_git_bounded(root_str, &["symbolic-ref", "--short", "HEAD"], 350)
+                    .and_then(|(c, s)| {
+                        if c == 0 {
+                            Some(s.trim().to_string())
+                        } else {
+                            None
+                        }
+                    })
+                    .filter(|s| !s.is_empty())
+            } else {
+                Some(b)
+            }
+        }
+        _ => run_git_bounded(root_str, &["symbolic-ref", "--short", "HEAD"], 350)
+            .and_then(|(c, s)| {
+                if c == 0 {
+                    Some(s.trim().to_string())
+                } else {
+                    None
+                }
+            })
+            .filter(|s| !s.is_empty()),
+    };
+
+    let head_ok = matches!(
+        run_git_bounded(root_str, &["rev-parse", "--verify", "HEAD"], 300),
+        Some((0, _))
+    );
+    let mut numstat_result = if head_ok {
+        run_git_bounded(root_str, &["diff", "--numstat", "HEAD"], 750)
+    } else {
+        run_git_bounded(root_str, &["diff", "--numstat", EMPTY_TREE_HASH], 600)
+    };
+    if head_ok && !matches!(numstat_result, Some((0, _))) {
+        numstat_result = run_git_bounded(root_str, &["diff", "--cached", "--numstat"], 600);
+    }
+    let numstat_raw = match numstat_result {
+        Some((0, out)) => out,
+        _ => return None,
+    };
+    let stats_map = parse_git_numstat(&numstat_raw);
+
+    let mut total_added: i64 = stats_map.values().map(|(a, _, _)| *a).sum();
+    let total_deleted: i64 = stats_map.values().map(|(_, d, _)| *d).sum();
+    let mut untracked_counts: Vec<(i64, bool)> = Vec::new();
+    for p in paths.iter().take(MAX_PATHS_PER_CHANGE) {
+        if stats_map.contains_key(p) {
+            untracked_counts.push((0, false));
+        } else {
+            let (ul, ubin) = count_untracked_lines_bounded(&root.join(p));
+            total_added += ul;
+            untracked_counts.push((ul, ubin));
+        }
+    }
+    let observed_count = paths.iter().take(MAX_PATHS_PER_CHANGE).count();
+    let untracked_observed = paths
+        .iter()
+        .take(MAX_PATHS_PER_CHANGE)
+        .filter(|p| !stats_map.contains_key(*p))
+        .count();
+    let files_changed = stats_map.len() + untracked_observed;
+
+    let mut files: Vec<GitDiffFileStat> = Vec::new();
+    for (idx, p) in paths.iter().take(MAX_PATHS_PER_CHANGE).enumerate() {
+        if files.len() >= MAX_PATHS_PER_CHANGE {
+            break;
+        }
+        let (added, deleted, binary) = if let Some(&(a, d, bin)) = stats_map.get(p) {
+            (a, d, bin)
+        } else {
+            let (ul, ubin) = untracked_counts.get(idx).copied().unwrap_or((0, false));
+            (ul, 0, ubin)
+        };
+        files.push(GitDiffFileStat {
+            path: p.clone(),
+            added,
+            deleted,
+            binary,
+            patch: None,
+        });
+    }
+    for (p, &(a, d, bin)) in &stats_map {
+        if files.len() >= MAX_PATHS_PER_CHANGE {
+            break;
+        }
+        if !files.iter().any(|f| &f.path == p) {
+            files.push(GitDiffFileStat {
+                path: p.clone(),
+                added: a,
+                deleted: d,
+                binary: bin,
+                patch: None,
+            });
+        }
+    }
+    attach_bounded_git_patches(root_str, head_ok, &mut files);
+    let truncated = files_changed > files.len() || observed_count > MAX_PATHS_PER_CHANGE;
+    Some(GitDiffSnapshot {
+        branch,
+        added: total_added,
+        deleted: total_deleted,
+        files_changed,
+        files,
+        truncated,
+        computed_at: now_iso(),
+    })
+}
+
+fn normalize_path_for_git_match(root: &Path, raw: &str) -> String {
+    let trimmed = raw.trim();
+    let rel = if let Ok(stripped) = Path::new(trimmed).strip_prefix(root) {
+        stripped.to_string_lossy().into_owned()
+    } else {
+        let root_s = root.to_string_lossy().replace('\\', "/");
+        let norm_s = trimmed.replace('\\', "/");
+        let root_trim = root_s.trim_end_matches('/');
+        if cfg!(windows) {
+            if norm_s
+                .to_ascii_lowercase()
+                .starts_with(&format!("{}/", root_trim.to_ascii_lowercase()))
+            {
+                norm_s[root_trim.len() + 1..].to_string()
+            } else {
+                norm_s
+            }
+        } else if let Some(rest) = norm_s.strip_prefix(&format!("{root_trim}/")) {
+            rest.to_string()
+        } else {
+            norm_s
+        }
+    };
+    let unified = rel.replace('\\', "/");
+    let no_dot = unified.strip_prefix("./").unwrap_or(&unified);
+    if cfg!(windows) {
+        no_dot.to_ascii_lowercase()
+    } else {
+        no_dot.to_string()
+    }
+}
+
+fn relative_path_in_root(root: &Path, raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let rel = if let Ok(stripped) = Path::new(trimmed).strip_prefix(root) {
+        stripped.to_string_lossy().into_owned()
+    } else {
+        let root_s = root.to_string_lossy().replace('\\', "/");
+        let norm_s = trimmed.replace('\\', "/");
+        let root_trim = root_s.trim_end_matches('/');
+        if cfg!(windows) {
+            if norm_s
+                .to_ascii_lowercase()
+                .starts_with(&format!("{}/", root_trim.to_ascii_lowercase()))
+            {
+                norm_s[root_trim.len() + 1..].to_string()
+            } else if Path::new(trimmed).is_absolute() {
+                return None;
+            } else {
+                norm_s
+            }
+        } else if let Some(rest) = norm_s.strip_prefix(&format!("{root_trim}/")) {
+            rest.to_string()
+        } else if Path::new(trimmed).is_absolute() {
+            return None;
+        } else {
+            norm_s
+        }
+    };
+    let unified = rel.replace('\\', "/");
+    let no_dot = unified.strip_prefix("./").unwrap_or(&unified);
+    valid_path_str(no_dot)
+}
+
+fn filter_git_diff_for_session(
+    repo_snap: &GitDiffSnapshot,
+    root: &Path,
+    session_paths: &[String],
+) -> GitDiffSnapshot {
+    if session_paths.is_empty() {
+        return GitDiffSnapshot {
+            branch: repo_snap.branch.clone(),
+            added: 0,
+            deleted: 0,
+            files_changed: 0,
+            files: Vec::new(),
+            truncated: false,
+            computed_at: repo_snap.computed_at.clone(),
+        };
+    }
+    let allowed: HashSet<String> = session_paths
+        .iter()
+        .map(|p| normalize_path_for_git_match(root, p))
+        .collect();
+    let mut files: Vec<GitDiffFileStat> = repo_snap
+        .files
+        .iter()
+        .filter(|f| allowed.contains(&normalize_path_for_git_match(root, &f.path)))
+        .cloned()
+        .collect();
+    let mut seen: HashSet<String> = files
+        .iter()
+        .map(|f| normalize_path_for_git_match(root, &f.path))
+        .collect();
+    let root_str = root.to_string_lossy().into_owned();
+    for raw_p in session_paths.iter().take(24) {
+        let Some(rel) = relative_path_in_root(root, raw_p) else {
+            continue;
+        };
+        let norm_key = normalize_path_for_git_match(root, &rel);
+        if seen.contains(&norm_key) {
+            continue;
+        }
+        if let Some((0, st_out)) =
+            run_git_bounded(&root_str, &["status", "--porcelain=v1", "--", &rel], 200)
+        {
+            let line = st_out.lines().next().unwrap_or("");
+            if line.starts_with("??") {
+                let (ul, ubin) = count_untracked_lines_bounded(&root.join(&rel));
+                seen.insert(norm_key);
+                files.push(GitDiffFileStat {
+                    path: rel,
+                    added: ul,
+                    deleted: 0,
+                    binary: ubin,
+                    patch: None,
+                });
+            } else if !line.trim().is_empty() {
+                if let Some((0, num_out)) =
+                    run_git_bounded(&root_str, &["diff", "--numstat", "HEAD", "--", &rel], 200)
+                {
+                    let parsed = parse_git_numstat(&num_out);
+                    if let Some(&(a, d, bin)) = parsed.get(&rel) {
+                        seen.insert(norm_key);
+                        files.push(GitDiffFileStat {
+                            path: rel,
+                            added: a,
+                            deleted: d,
+                            binary: bin,
+                            patch: None,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    let added: i64 = files.iter().map(|f| f.added).sum();
+    let deleted: i64 = files.iter().map(|f| f.deleted).sum();
+    let files_changed = files.len();
+    GitDiffSnapshot {
+        branch: repo_snap.branch.clone(),
+        added,
+        deleted,
+        files_changed,
+        files,
+        truncated: false,
+        computed_at: repo_snap.computed_at.clone(),
+    }
+}
+
+fn file_mtime_ms(path: &Path) -> i64 {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn corroborate_git_workspaces(journal: &Journal, reg: &mut MultiTailRegistry) -> usize {
+    let Ok((summaries, _)) = journal.cached_summaries_and_sources() else {
+        return 0;
+    };
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let mut pairs: Vec<(String, String, bool)> = Vec::new();
+    for s in &summaries {
+        let is_active = s.lifecycle == "active";
+        let is_live = matches!(s.lifecycle.as_str(), "active" | "waiting_reported");
+        let recent = s
+            .last_observed_at
+            .as_deref()
+            .and_then(parse_time_ms)
+            .map(|t| (now_ms - t) <= 2 * 3_600_000)
+            .unwrap_or(false);
+        if !is_live && !recent {
+            continue;
+        }
+        if let Some(cwd) = journal.get_session_workspace(&s.session_id) {
+            pairs.push((s.session_id.clone(), cwd, is_active));
+        }
+    }
+    if pairs.is_empty() {
+        return 0;
+    }
+    let mut root_sessions: Vec<GitRootSessions> = Vec::new();
+    for (sid, cwd, is_active) in pairs {
+        let Some(root) = find_git_root(Path::new(&cwd)) else {
+            continue;
+        };
+        let root_str = root.to_string_lossy().into_owned();
+        let key = root_str.to_ascii_lowercase();
+        if let Some((_, _, sids)) = root_sessions.iter_mut().find(|(k, _, _)| k == &key) {
+            sids.push((sid, is_active));
+        } else if root_sessions.len() < 8 {
+            root_sessions.push((key, root_str, vec![(sid, is_active)]));
+        }
+    }
+    let mut total_inserted = 0usize;
+    for (root_key, root_str, sids) in &root_sessions {
+        let root = Path::new(root_str);
+        let stamp_ms = git_index_stamp_ms(root);
+        let snap_key = format!("root::{root_key}");
+        let Some((code, raw)) =
+            run_git_bounded(root_str, &["status", "--porcelain=v1", "-uall"], 750)
+        else {
+            continue;
+        };
+        if code != 0 {
+            continue;
+        }
+        let paths = parse_git_porcelain(&raw);
+        let file_ms = max_dirty_mtime_ms(root, &paths);
+        let effective_ms = file_ms.max(stamp_ms);
+        let Some(repo_snap) = build_git_diff_snapshot(root, root_str, &paths) else {
+            continue;
+        };
+        let mut cur_files: GitRepoFileMap = HashMap::with_capacity(repo_snap.files.len());
+        for f in &repo_snap.files {
+            let mt = file_mtime_ms(&root.join(&f.path));
+            cur_files.insert(f.path.clone(), (f.added, f.deleted, f.binary, mt));
+        }
+
+        let delta_paths: Vec<String> = if let Some(prev_files) = reg.git_repo_files.get(root_key) {
+            cur_files
+                .iter()
+                .filter(|(p, sig)| prev_files.get(*p) != Some(*sig))
+                .map(|(p, _)| p.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        prune_hash_map(&mut reg.git_repo_files, 64);
+        reg.git_repo_files.insert(root_key.clone(), cur_files);
+
+        if !delta_paths.is_empty() {
+            let paths_hash = sha256_hex(&format!("{}:{}", effective_ms, delta_paths.join("\n")));
+            let sref = sha256_hex(&format!("workspace_git:{root_str}"));
+            let obs = if effective_ms > 0 {
+                format_iso_ms(effective_ms)
+            } else {
+                now_iso()
+            };
+            for (sid, is_active) in sids {
+                if !*is_active {
+                    continue;
+                }
+                let ev = make_generic_envelope(
+                    "workspace_git",
+                    "git_delta",
+                    &sref,
+                    sid,
+                    None,
+                    0,
+                    &format!("git:{sid}:{paths_hash}"),
+                    &obs,
+                    Some(obs.clone()),
+                    "P",
+                    "workspace.change_observed",
+                    json!({"paths": delta_paths, "change_kind": "modified"}),
+                );
+                total_inserted += journal.append_envelopes(&[ev]).inserted;
+            }
+        }
+
+        let sig_parts: Vec<String> = repo_snap
+            .files
+            .iter()
+            .map(|f| format!("{}:{}:{}:{}", f.path, f.added, f.deleted, f.binary))
+            .collect();
+        let state_sig = sha256_hex(&format!(
+            "{}:{}:{}:{}:{}",
+            effective_ms,
+            repo_snap.branch.as_deref().unwrap_or(""),
+            repo_snap.added,
+            repo_snap.deleted,
+            sig_parts.join("\n")
+        ));
+        let prev_sig = reg.git_snapshots.get(&snap_key).map(|x| x.1.clone());
+        prune_hash_map(&mut reg.git_snapshots, 128);
+        reg.git_snapshots
+            .insert(snap_key, (effective_ms, state_sig.clone()));
+        let changed = prev_sig.as_deref() != Some(state_sig.as_str()) || !delta_paths.is_empty();
+        for (sid, _) in sids {
+            let session_paths = journal
+                .cached_projection(sid)
+                .ok()
+                .flatten()
+                .map(|p| p.changed_paths)
+                .unwrap_or_default();
+            let sess_sig = sha256_hex(&format!("{}:{}", state_sig, session_paths.join("\n")));
+            if changed
+                || reg.git_session_sigs.get(sid).map(String::as_str) != Some(sess_sig.as_str())
+            {
+                let scoped = filter_git_diff_for_session(&repo_snap, root, &session_paths);
+                journal.set_session_git_diff(sid, &scoped);
+                prune_hash_map(&mut reg.git_session_sigs, 2048);
+                reg.git_session_sigs.insert(sid.clone(), sess_sig);
+            }
+        }
+    }
+    total_inserted
+}
+
+pub(crate) fn opencode_spool_path() -> Option<PathBuf> {
+    if let Ok(v) = std::env::var("AWR_OPENCODE_SPOOL") {
+        let t = v.trim();
+        if t == "off" {
+            return None;
+        }
+        if !t.is_empty() {
+            return Some(PathBuf::from(t));
+        }
+    }
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        let t = local.trim();
+        if !t.is_empty() {
+            return Some(
+                Path::new(t)
+                    .join("AgentWorkReceipt")
+                    .join("opencode-spool.jsonl"),
+            );
+        }
+    }
+    Some(std::env::temp_dir().join("agent-work-receipt-opencode-spool.jsonl"))
+}
+
+fn sanitize_opencode_meta_text(raw: &str, max_chars: usize) -> Option<String> {
+    let redacted = crate::redact_secrets_str(raw);
+    let trimmed = redacted.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    if upper.contains("CANARY_")
+        || upper.contains("SECRET")
+        || upper.contains("PASSWORD")
+        || upper.contains("TOKEN=")
+        || upper.contains("BEARER ")
+    {
+        return None;
+    }
+    let clean: String = trimmed
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(max_chars)
+        .collect();
+    let c2 = clean.trim().to_string();
+    if c2.is_empty() {
+        None
+    } else {
+        Some(c2)
+    }
+}
+
+fn sanitize_waiting_kind(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "permission" => "permission",
+        "form" => "form",
+        "question" => "question",
+        "plan" => "plan",
+        "confirmation" => "confirmation",
+        _ => "permission",
+    }
+}
+
+fn meta_now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+const MAX_OPENCODE_META_SESSIONS: usize = 1024;
+
+fn prune_opencode_meta(mmap: &mut HashMap<String, crate::OpenCodeSessionMeta>, keep_sid: &str) {
+    if mmap.len() <= MAX_OPENCODE_META_SESSIONS {
+        return;
+    }
+    let mut keys: Vec<(i64, String)> = mmap
+        .iter()
+        .map(|(k, v)| (v.last_touched_ms, k.clone()))
+        .collect();
+    keys.sort_by_key(|a| std::cmp::Reverse(a.0));
+    let drop_keys: HashSet<String> = keys
+        .into_iter()
+        .skip(MAX_OPENCODE_META_SESSIONS / 2)
+        .map(|(_, k)| k)
+        .filter(|k| k != keep_sid)
+        .collect();
+    mmap.retain(|k, _| !drop_keys.contains(k));
+}
+
+fn push_opencode_activity(
+    meta: &mut crate::OpenCodeSessionMeta,
+    label: String,
+    detail: Option<String>,
+    status: &str,
+    at: &str,
+) {
+    if meta.recent_activities.len() >= 8 {
+        meta.recent_activities.remove(0);
+    }
+    meta.recent_activities.push(crate::OpenCodeActivityDto {
+        label,
+        detail,
+        status: status.to_string(),
+        at: at.to_string(),
+    });
+}
+
+const MAX_SPOOL_LINE_BYTES: usize = 1024 * 1024;
+
+enum SpoolLineRead {
+    Line(Vec<u8>, u64),
+    TooLong(u64),
+    Incomplete,
+    Eof,
+}
+
+fn read_spool_line_bounded<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<SpoolLineRead> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut consumed_total: u64 = 0;
+    let mut overflow = false;
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if available.is_empty() {
+            if consumed_total == 0 {
+                return Ok(SpoolLineRead::Eof);
+            }
+            // Partial trailing line (writer mid-append): do not advance the offset.
+            return Ok(SpoolLineRead::Incomplete);
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            consumed_total += take as u64;
+            if !overflow && out.len() + take > max_bytes {
+                overflow = true;
+                out.clear();
+            }
+            if !overflow {
+                out.extend_from_slice(&available[..take]);
+            }
+            reader.consume(take);
+            if overflow {
+                return Ok(SpoolLineRead::TooLong(consumed_total));
+            }
+            return Ok(SpoolLineRead::Line(out, consumed_total));
+        }
+        let len = available.len();
+        consumed_total += len as u64;
+        if !overflow {
+            if out.len() + len > max_bytes {
+                overflow = true;
+                out.clear();
+                out.shrink_to_fit();
+            } else {
+                out.extend_from_slice(available);
+            }
+        }
+        reader.consume(len);
+    }
+}
+
+fn prune_hash_set(set: &mut HashSet<String>, keep: usize) {
+    if set.len() <= keep {
+        return;
+    }
+    let target = keep / 2;
+    let keys: Vec<String> = set
+        .iter()
+        .take(set.len().saturating_sub(target))
+        .cloned()
+        .collect();
+    for k in keys {
+        set.remove(&k);
+    }
+}
+
+pub(crate) fn ingest_opencode_spool(journal: &Journal, reg: &mut MultiTailRegistry) -> IngestStats {
+    let started = std::time::Instant::now();
+    let started_at = now_iso();
+    let mut stats = IngestStats {
+        files_discovered: 0,
+        files_processed: 0,
+        files_capped: 0,
+        events_parsed: 0,
+        events_inserted: 0,
+        events_duplicates: 0,
+        sessions_seen: 0,
+        errors: 0,
+        error_messages: Vec::new(),
+        truncated: false,
+        started_at: started_at.clone(),
+        finished_at: started_at,
+        duration_ms: 0,
+    };
+    let Some(path) = opencode_spool_path() else {
+        return stats;
+    };
+    stats.files_discovered = 1;
+    let mut file = match std::fs::File::open(&path) {
+        Ok(f) => f,
+        Err(_) => return stats,
+    };
+    stats.files_processed = 1;
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    if len == reg.opencode_spool_offset {
+        return stats;
+    }
+    if len < reg.opencode_spool_offset {
+        reg.opencode_spool_offset = 0;
+    }
+    if file
+        .seek(SeekFrom::Start(reg.opencode_spool_offset))
+        .is_err()
+    {
+        reg.opencode_spool_offset = 0;
+        let _ = file.seek(SeekFrom::Start(0));
+    }
+    let sref = sha256_hex(&format!("opencode-spool:{}", path.to_string_lossy()));
+    let mut reader = std::io::BufReader::new(file);
+    let mut sids: HashSet<String> = HashSet::new();
+    let mut cutoff_cache: HashMap<String, i64> = HashMap::new();
+    loop {
+        let (bytes, consumed) = match read_spool_line_bounded(&mut reader, MAX_SPOOL_LINE_BYTES) {
+            Ok(SpoolLineRead::Line(bytes, n)) => (bytes, n),
+            Ok(SpoolLineRead::TooLong(n)) => {
+                reg.opencode_spool_offset += n;
+                stats.errors += 1;
+                stats.truncated = true;
+                continue;
+            }
+            Ok(SpoolLineRead::Incomplete) | Ok(SpoolLineRead::Eof) => break,
+            Err(_) => {
+                stats.errors += 1;
+                break;
+            }
+        };
+        reg.opencode_spool_offset += consumed;
+        let line = String::from_utf8_lossy(&bytes);
+        let text = line.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(text) else {
+            stats.errors += 1;
+            continue;
+        };
+        if v.get("v").and_then(Value::as_i64) != Some(1) {
+            stats.errors += 1;
+            continue;
+        }
+        let kind = v
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if kind == "boot" {
+            stats.events_parsed += 1;
+            continue;
+        }
+        let Some(raw_sid) = v
+            .get("sessionID")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            stats.errors += 1;
+            continue;
+        };
+        let sid = raw_sid.to_string();
+        let at_ms = v
+            .get("at")
+            .and_then(Value::as_i64)
+            .filter(|t| *t > 0)
+            .unwrap_or_else(|| {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(0)
+            });
+        let cutoff = *cutoff_cache
+            .entry(sid.clone())
+            .or_insert_with(|| journal.dismissed_cutoff_ms(&sid));
+        if at_ms <= cutoff {
+            // Deleted/cleared session: never replay spool records at or before the cutoff.
+            continue;
+        }
+        sids.insert(sid.clone());
+        let obs = epoch_to_iso_ms(at_ms);
+        let seq_plugin = v.get("seq").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let boot = v.get("boot").and_then(Value::as_i64).unwrap_or(0);
+        if kind != "tool_after" {
+            if let Some(t) = v
+                .get("title")
+                .and_then(Value::as_str)
+                .and_then(sanitize_title_candidate)
+            {
+                journal.set_session_title(&sid, &t);
+            }
+        }
+        let cwd = v
+            .get("cwd")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.to_string());
+        if let Some(c) = &cwd {
+            journal.set_session_workspace(&sid, c);
+        }
+        let mut events: Vec<EventEnvelope> = Vec::new();
+        if !reg.opencode_spool_started.contains(&sid) {
+            prune_hash_set(&mut reg.opencode_spool_started, 2048);
+            reg.opencode_spool_started.insert(sid.clone());
+            let mut started_map = serde_json::Map::new();
+            if let Some(c) = &cwd {
+                started_map.insert(
+                    "workspace_label_hash".to_string(),
+                    Value::String(derive_workspace_label_hash(c)),
+                );
+            }
+            events.push(make_generic_envelope(
+                "opencode",
+                "plugin_spool",
+                &sref,
+                &sid,
+                None,
+                0,
+                &format!("ocp_start:{raw_sid}"),
+                &obs,
+                Some(obs.clone()),
+                "P",
+                "session.started",
+                Value::Object(started_map),
+            ));
+            events.push(make_generic_envelope(
+                "opencode",
+                "plugin_spool",
+                &sref,
+                &sid,
+                None,
+                1,
+                &format!("ocp_health:{raw_sid}"),
+                &obs,
+                Some(obs.clone()),
+                "P",
+                "source.health_changed",
+                json!({"health": "healthy"}),
+            ));
+        }
+        let rec = format!("ocp:{boot}:{kind}:{raw_sid}:{seq_plugin}");
+        if let Ok(mut mmap) = crate::opencode_meta_map().lock() {
+            let entry = mmap.entry(sid.clone()).or_default();
+            entry.last_touched_ms = meta_now_ms();
+            if let Some(m) = v
+                .get("model")
+                .and_then(Value::as_str)
+                .and_then(|s| sanitize_opencode_meta_text(s, 80))
+            {
+                entry.model_label = Some(m);
+            }
+            if let Some(p) = v
+                .get("parentID")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                entry.parent_session_id = Some(p.to_string());
+            }
+            match kind.as_str() {
+                "prompt" | "activity" => {
+                    entry.waiting_kind = None;
+                    entry.waiting_detail = None;
+                    entry.sub_state = None;
+                    if let Some(tool) = v
+                        .get("tool")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let detail = v
+                            .get("detail")
+                            .and_then(Value::as_str)
+                            .and_then(|s| sanitize_opencode_meta_text(s, 140));
+                        push_opencode_activity(entry, tool.to_string(), detail, "running", &obs);
+                    }
+                }
+                "retrying" => {
+                    entry.sub_state = Some("retrying".to_string());
+                }
+                "compacting" => {
+                    entry.sub_state = Some("compacting".to_string());
+                }
+                "waiting" => {
+                    let wk = sanitize_waiting_kind(
+                        v.get("waitingKind")
+                            .and_then(Value::as_str)
+                            .unwrap_or("permission"),
+                    );
+                    entry.waiting_kind = Some(wk.to_string());
+                    entry.waiting_detail = v
+                        .get("action")
+                        .and_then(Value::as_str)
+                        .and_then(|s| sanitize_opencode_meta_text(s, 180));
+                    entry.sub_state = None;
+                }
+                "idle" => {
+                    let outcome = v
+                        .get("outcome")
+                        .and_then(Value::as_str)
+                        .unwrap_or("succeeded");
+                    entry.waiting_kind = None;
+                    entry.waiting_detail = None;
+                    entry.sub_state = if outcome == "interrupted" {
+                        Some("interrupted".to_string())
+                    } else {
+                        None
+                    };
+                }
+                "failed" => {
+                    entry.waiting_kind = None;
+                    entry.waiting_detail = None;
+                    entry.sub_state = Some("failed".to_string());
+                    entry.failure_summary = v
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .and_then(|s| sanitize_opencode_meta_text(s, 220));
+                }
+                "tool_after" => {
+                    entry.sub_state = None;
+                    let tool = v.get("tool").and_then(Value::as_str).unwrap_or("tool");
+                    let tool: String = tool
+                        .chars()
+                        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+                        .take(32)
+                        .collect();
+                    let status = v
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .unwrap_or("completed");
+                    let st = if status == "error" { "failed" } else { "ok" };
+                    let detail = v
+                        .get("filePath")
+                        .and_then(Value::as_str)
+                        .or_else(|| v.get("command").and_then(Value::as_str))
+                        .and_then(|s| sanitize_opencode_meta_text(s, 140));
+                    push_opencode_activity(entry, tool, detail, st, &obs);
+                }
+                _ => {}
+            }
+            prune_opencode_meta(&mut mmap, &sid);
+        }
+        match kind.as_str() {
+            "created" | "renamed" => {}
+            "prompt" | "activity" | "retrying" | "compacting" => {
+                events.push(make_generic_envelope(
+                    "opencode",
+                    "plugin_spool",
+                    &sref,
+                    &sid,
+                    None,
+                    seq_plugin,
+                    &rec,
+                    &obs,
+                    Some(obs.clone()),
+                    "P",
+                    "session.activity_observed",
+                    json!({}),
+                ));
+            }
+            "idle" => {
+                let outcome = v
+                    .get("outcome")
+                    .and_then(Value::as_str)
+                    .unwrap_or("succeeded");
+                events.push(make_generic_envelope(
+                    "opencode",
+                    "plugin_spool",
+                    &sref,
+                    &sid,
+                    None,
+                    seq_plugin,
+                    &rec,
+                    &obs,
+                    Some(obs.clone()),
+                    "P",
+                    "session.finished_reported",
+                    json!({"outcome": outcome}),
+                ));
+            }
+            "failed" => {
+                let err = v.get("error").and_then(Value::as_str).unwrap_or("");
+                let bounded_err: String = err.chars().take(240).collect();
+                events.push(make_generic_envelope(
+                    "opencode",
+                    "plugin_spool",
+                    &sref,
+                    &sid,
+                    None,
+                    seq_plugin,
+                    &rec,
+                    &obs,
+                    Some(obs.clone()),
+                    "P",
+                    "session.finished_reported",
+                    json!({"failed": true, "error": bounded_err}),
+                ));
+            }
+            "waiting" => {
+                let action = v
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("permission");
+                events.push(make_generic_envelope(
+                    "opencode",
+                    "plugin_spool",
+                    &sref,
+                    &sid,
+                    None,
+                    seq_plugin,
+                    &rec,
+                    &obs,
+                    Some(obs.clone()),
+                    "I",
+                    "session.waiting_reported",
+                    json!({"reason": "opencode_permission_asked", "action": action}),
+                ));
+            }
+            "tool_after" => {
+                events.push(make_generic_envelope(
+                    "opencode",
+                    "plugin_spool",
+                    &sref,
+                    &sid,
+                    None,
+                    seq_plugin,
+                    &format!("{rec}:act"),
+                    &obs,
+                    Some(obs.clone()),
+                    "P",
+                    "session.activity_observed",
+                    json!({}),
+                ));
+                let tool = v.get("tool").and_then(Value::as_str).unwrap_or("");
+                let status = v.get("status").and_then(Value::as_str).unwrap_or("");
+                if matches!(tool, "edit" | "write" | "multiedit" | "patch") && status != "error" {
+                    if let Some(fp) = v
+                        .get("filePath")
+                        .and_then(Value::as_str)
+                        .and_then(valid_path_str)
+                    {
+                        events.push(make_generic_envelope(
+                            "opencode",
+                            "plugin_spool",
+                            &sref,
+                            &sid,
+                            None,
+                            seq_plugin,
+                            &format!("{rec}:chg"),
+                            &obs,
+                            Some(obs.clone()),
+                            "P",
+                            "workspace.change_observed",
+                            json!({"paths": [fp], "change_kind": "modified"}),
+                        ));
+                    }
+                }
+                if tool == "bash" {
+                    if let Some(code) = v.get("exit").and_then(Value::as_i64) {
+                        let command = v.get("command").and_then(Value::as_str).unwrap_or("");
+                        if let Some(runner) = extract_test_runner(command) {
+                            if !is_masked_shell_command(command) {
+                                let output = v.get("output").and_then(Value::as_str).unwrap_or("");
+                                let counts = extract_check_counts(output);
+                                let res =
+                                    if code == 0 && status != "error" && counts.1.unwrap_or(0) == 0
+                                    {
+                                        "passed"
+                                    } else {
+                                        "failed"
+                                    };
+                                events.push(make_generic_envelope(
+                                    "opencode",
+                                    "plugin_spool",
+                                    &sref,
+                                    &sid,
+                                    None,
+                                    seq_plugin,
+                                    &format!("{rec}:chk"),
+                                    &obs,
+                                    Some(obs.clone()),
+                                    "A",
+                                    "check.result_reported",
+                                    build_check_payload(runner, res, Some(code), counts),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            "execution_started" => {
+                events.push(make_generic_envelope(
+                    "opencode",
+                    "plugin_spool",
+                    &sref,
+                    &sid,
+                    None,
+                    seq_plugin,
+                    &format!("{rec}:start"),
+                    &obs,
+                    Some(obs.clone()),
+                    "P",
+                    "session.activity_observed",
+                    json!({}),
+                ));
+            }
+            "todo" | "usage" | "text_end" => {}
+            _ => {}
+        }
+        enrich_opencode_meta_from_spool(&sid, &kind, &v, &obs);
+        stats.events_parsed += events.len();
+        let outcome = journal.append_envelopes(&events);
+        stats.events_inserted += outcome.inserted;
+        stats.events_duplicates += outcome.duplicates;
+    }
+    stats.sessions_seen = sids.len();
+    if stats.files_processed > 0 {
+        reg.active_adapters.insert("opencode".to_string());
+    }
+    stats.finished_at = now_iso();
+    stats.duration_ms = started.elapsed().as_millis() as i64;
+    stats
+}
+
+pub(crate) fn ingest_opencode_spool_fast(
+    journal: &Journal,
+    registry: &Arc<Mutex<MultiTailRegistry>>,
+) -> usize {
+    let mut reg = registry.lock().unwrap();
+    let spool = ingest_opencode_spool(journal, &mut reg);
+    let inserted = spool.events_inserted;
+    if inserted > 0 || !reg.adapter_stats.contains_key("opencode") {
+        let entry = reg
+            .adapter_stats
+            .entry("opencode".to_string())
+            .or_insert_with(|| IngestStats {
+                files_discovered: 0,
+                files_processed: 0,
+                files_capped: 0,
+                events_parsed: 0,
+                events_inserted: 0,
+                events_duplicates: 0,
+                sessions_seen: 0,
+                errors: 0,
+                error_messages: Vec::new(),
+                truncated: false,
+                started_at: spool.started_at.clone(),
+                finished_at: spool.finished_at.clone(),
+                duration_ms: 0,
+            });
+        entry.events_parsed += spool.events_parsed;
+        entry.events_inserted += spool.events_inserted;
+        entry.events_duplicates += spool.events_duplicates;
+        entry.errors += spool.errors;
+        entry.finished_at = spool.finished_at;
+    }
+    inserted
+}
+
+pub(crate) fn ingest_all_auto_with_homes(
+    journal: &Journal,
+    registry: &Arc<Mutex<MultiTailRegistry>>,
+    homes: &DiscoveredHomes,
+) -> usize {
+    let enabled = enabled_adapters();
+    let mut reg = registry.lock().unwrap();
+    let mut total_inserted = 0usize;
+
+    if enabled.opencode {
+        let spool = ingest_opencode_spool(journal, &mut reg);
+        let mut ocs = if !homes.opencode_dbs.is_empty() {
+            ingest_opencode_dbs(journal, &homes.opencode_dbs, &mut reg)
+        } else {
+            spool.clone()
+        };
+        if !homes.opencode_dbs.is_empty() {
+            ocs.files_discovered += spool.files_discovered;
+            ocs.files_processed += spool.files_processed;
+            ocs.events_parsed += spool.events_parsed;
+            ocs.events_inserted += spool.events_inserted;
+            ocs.events_duplicates += spool.events_duplicates;
+            ocs.errors += spool.errors;
+            ocs.sessions_seen += spool.sessions_seen;
+        }
+        total_inserted += ocs.events_inserted;
+        reg.adapter_stats.insert("opencode".to_string(), ocs);
+    }
+
+    total_inserted += corroborate_git_workspaces(journal, &mut reg);
+
+    total_inserted
+}
+
+pub(crate) fn ingest_all_auto(
+    journal: &Journal,
+    registry: &Arc<Mutex<MultiTailRegistry>>,
+) -> (usize, DiscoveredHomes) {
+    let homes = discover_local_homes();
+    let total_inserted = ingest_all_auto_with_homes(journal, registry, &homes);
+    (total_inserted, homes)
+}
+
+fn clip_clean_chars(s: &str, max_chars: usize) -> String {
+    let trimmed = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let count = trimmed.chars().count();
+    if count <= max_chars {
+        return trimmed;
+    }
+    let keep = max_chars.saturating_sub(1);
+    let mut out: String = trimmed.chars().take(keep).collect();
+    out.push('…');
+    out
+}
+
+fn basename_or_tail(path_like: &str) -> String {
+    let clean = path_like.trim();
+    if clean.is_empty() {
+        return String::new();
+    }
+    let name = clean.rsplit(['/', '\\']).next().unwrap_or(clean);
+    if name.chars().count() <= 44 {
+        return name.to_string();
+    }
+    if let Some(dot) = name.rfind('.') {
+        let ext = &name[dot..];
+        let ext_len = ext.chars().count();
+        if ext_len <= 10 && 44 > ext_len + 6 {
+            let head: String = name.chars().take(44 - ext_len - 1).collect();
+            return format!("{head}…{ext}");
+        }
+    }
+    clip_clean_chars(name, 44)
+}
+
+fn format_opencode_tool_action(
+    tool: &str,
+    command: Option<&str>,
+    file_path: Option<&str>,
+    target: Option<&str>,
+    raw_label: Option<&str>,
+) -> (String, Option<String>) {
+    let tl = tool.trim().to_ascii_lowercase();
+    match tl.as_str() {
+        "bash" | "shell" => {
+            let cmd = command.or(target).unwrap_or("").trim();
+            if let Some(runner) = extract_test_runner(cmd) {
+                let verb = match runner {
+                    "eslint" | "ruff" | "biome" => "Linting",
+                    "tsc" | "mypy" | "pyright" => "Typechecking",
+                    _ if cmd.to_ascii_lowercase().contains("build") => "Building",
+                    _ => "Running tests",
+                };
+                return (verb.to_string(), Some(runner.to_string()));
+            }
+            let redacted = crate::redact_secrets_str(cmd);
+            let short = if redacted.is_empty() {
+                None
+            } else {
+                Some(clip_clean_chars(&redacted, 52))
+            };
+            ("Running".to_string(), short)
+        }
+        "read" => {
+            let src = file_path.or(target).or(raw_label).unwrap_or("");
+            let base = basename_or_tail(&crate::redact_secrets_str(src));
+            (
+                "Reading".to_string(),
+                if base.is_empty() { None } else { Some(base) },
+            )
+        }
+        "edit" | "write" | "multiedit" | "patch" | "apply_patch" => {
+            let src = file_path.or(target).or(raw_label).unwrap_or("");
+            let base = basename_or_tail(&crate::redact_secrets_str(src));
+            (
+                "Editing".to_string(),
+                if base.is_empty() { None } else { Some(base) },
+            )
+        }
+        "grep" | "glob" | "list" | "find" | "ripgrep" => {
+            let q = target.or(file_path).or(raw_label).unwrap_or("");
+            let cleaned = clip_clean_chars(&crate::redact_secrets_str(q), 48);
+            (
+                "Searching".to_string(),
+                if cleaned.is_empty() {
+                    None
+                } else {
+                    Some(cleaned)
+                },
+            )
+        }
+        "webfetch" => {
+            let u = target.or(raw_label).unwrap_or("");
+            let cleaned = clip_clean_chars(&crate::redact_secrets_str(u), 48);
+            let show = !cleaned.is_empty() && !cleaned.eq_ignore_ascii_case("webfetch");
+            (
+                "Fetching page".to_string(),
+                if show { Some(cleaned) } else { None },
+            )
+        }
+        "websearch" => {
+            let q = target.or(raw_label).unwrap_or("");
+            let cleaned = clip_clean_chars(&crate::redact_secrets_str(q), 48);
+            let show = !cleaned.is_empty() && !cleaned.eq_ignore_ascii_case("websearch");
+            (
+                "Searching web".to_string(),
+                if show { Some(cleaned) } else { None },
+            )
+        }
+        "task" => {
+            let d = target.or(raw_label).unwrap_or("");
+            let cleaned = clip_clean_chars(&crate::redact_secrets_str(d), 48);
+            (
+                "Delegating".to_string(),
+                if cleaned.is_empty() {
+                    None
+                } else {
+                    Some(cleaned)
+                },
+            )
+        }
+        "todowrite" | "todo_write" => ("Updating plan".to_string(), None),
+        "" => {
+            let fallback = raw_label.unwrap_or("Working");
+            (
+                clip_clean_chars(fallback, 24),
+                target.map(|t| clip_clean_chars(&crate::redact_secrets_str(t), 48)),
+            )
+        }
+        other => {
+            if let Some(rest) = other.strip_prefix("mcp_") {
+                (
+                    "MCP tool".to_string(),
+                    Some(clip_clean_chars(&rest.replace('_', ": "), 44)),
+                )
+            } else if other.contains(':') || other.contains('/') {
+                ("MCP tool".to_string(), Some(clip_clean_chars(other, 44)))
+            } else {
+                let d = target.or(file_path).or(raw_label).unwrap_or(other);
+                (
+                    "Working".to_string(),
+                    Some(clip_clean_chars(&crate::redact_secrets_str(d), 44)),
+                )
+            }
+        }
+    }
+}
+
+fn extract_tail_lines_redacted(raw: &str, max_lines: usize, max_line_chars: usize) -> Vec<String> {
+    let mut non_empty: Vec<&str> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if non_empty.len() > max_lines {
+        non_empty = non_empty.split_off(non_empty.len() - max_lines);
+    }
+    non_empty
+        .into_iter()
+        .map(|l| clip_clean_chars(&crate::redact_secrets_str(l), max_line_chars))
+        .filter(|l| !l.is_empty())
+        .collect()
+}
+
+fn enrich_opencode_meta_from_spool(sid: &str, kind: &str, v: &Value, obs: &str) {
+    let Ok(mut mmap) = crate::opencode_meta_map().lock() else {
+        return;
+    };
+    let meta = mmap.entry(sid.to_string()).or_default();
+    meta.last_touched_ms = meta_now_ms();
+
+    if let Some(m) = v
+        .get("model")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        meta.model_label = Some(clip_clean_chars(m, 48));
+    }
+    if let Some(p) = v
+        .get("parentSessionId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        meta.parent_session_id = Some(p.trim().to_string());
+    }
+    if let Some(pr) = v
+        .get("prompt")
+        .or_else(|| v.get("latestPrompt"))
+        .or_else(|| {
+            if kind == "prompt" {
+                v.get("text")
+            } else {
+                None
+            }
+        })
+        .and_then(Value::as_str)
+    {
+        let cleaned = clip_clean_chars(&crate::redact_secrets_str(pr), 180);
+        if !cleaned.is_empty() {
+            meta.latest_prompt = Some(cleaned);
+        }
+    }
+    if let Some(ts) = v
+        .get("turnStartedAt")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        meta.turn_started_at = Some(ts.trim().to_string());
+    }
+    if let Some(toks) = v
+        .get("contextTokens")
+        .and_then(Value::as_i64)
+        .filter(|&n| n > 0)
+    {
+        meta.context_tokens = Some(toks);
+    }
+    if let Some(says) = v.get("agentSays").and_then(Value::as_str) {
+        let cleaned = clip_clean_chars(&crate::redact_secrets_str(says), 280);
+        if !cleaned.is_empty() {
+            meta.agent_says = Some(cleaned);
+        }
+    }
+    if let Some(arr) = v.get("todos").and_then(Value::as_array) {
+        let mut parsed = Vec::with_capacity(arr.len().min(16));
+        for item in arr.iter().take(16) {
+            let content = item
+                .get("content")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if content.is_empty() {
+                continue;
+            }
+            let status = item
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("pending")
+                .trim();
+            let priority = item
+                .get("priority")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_string());
+            parsed.push(crate::OpenCodeTodoDto {
+                content: clip_clean_chars(&crate::redact_secrets_str(content), 120),
+                status: status.to_string(),
+                priority,
+            });
+        }
+        meta.todos = Some(parsed);
+    }
+    if let Some(arr) = v.get("outputTail").and_then(Value::as_array) {
+        let tail: Vec<String> = arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|l| clip_clean_chars(&crate::redact_secrets_str(l), 180))
+            .filter(|l| !l.is_empty())
+            .take(3)
+            .collect();
+        if !tail.is_empty() {
+            meta.live_output_tail = Some(tail);
+        }
+    }
+
+    match kind {
+        "execution_started" | "prompt" => {
+            if meta.turn_started_at.is_none() || kind == "execution_started" {
+                meta.turn_started_at = Some(obs.to_string());
+            }
+            meta.waiting_kind = None;
+            meta.waiting_detail = None;
+            meta.failure_summary = None;
+            meta.agent_says = None;
+            meta.live_output_tail = None;
+            if kind == "prompt" {
+                meta.current_action_label = Some("Thinking".to_string());
+                meta.current_action_detail = None;
+            }
+        }
+        "activity" | "tool_before" => {
+            let via = v.get("via").and_then(Value::as_str).unwrap_or("");
+            if via == "session.execution.started" {
+                meta.turn_started_at = Some(obs.to_string());
+                meta.agent_says = None;
+                meta.live_output_tail = None;
+            }
+            if let Some(tool) = v
+                .get("tool")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                let cmd = v.get("command").and_then(Value::as_str);
+                let fp = v.get("filePath").and_then(Value::as_str);
+                let tgt = v
+                    .get("detail")
+                    .or_else(|| v.get("target"))
+                    .and_then(Value::as_str);
+                let lbl = v
+                    .get("label")
+                    .or_else(|| v.get("toolTitle"))
+                    .and_then(Value::as_str);
+                let (verb, detail) = format_opencode_tool_action(tool, cmd, fp, tgt, lbl);
+                meta.current_action_label = Some(verb);
+                meta.current_action_detail = detail;
+            } else if via == "permission.replied"
+                || via == "question.replied"
+                || via == "session.status"
+                || via == "session.step.started"
+            {
+                meta.current_action_label = Some("Thinking".to_string());
+                meta.current_action_detail = None;
+            }
+            meta.waiting_kind = None;
+            meta.waiting_detail = None;
+            meta.failure_summary = None;
+            meta.sub_state = None;
+            if meta.turn_started_at.is_none() {
+                meta.turn_started_at = Some(obs.to_string());
+            }
+        }
+        "tool_after" => {
+            let tool = v.get("tool").and_then(Value::as_str).unwrap_or("");
+            let status = v.get("status").and_then(Value::as_str).unwrap_or("");
+            let tl = tool.trim().to_ascii_lowercase();
+            let allow_tail = matches!(
+                tl.as_str(),
+                "bash" | "shell" | "task" | "webfetch" | "websearch"
+            ) || status == "error";
+            if allow_tail {
+                if let Some(arr) = v.get("outputTail").and_then(Value::as_array) {
+                    let tail: Vec<String> = arr
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(|l| clip_clean_chars(&crate::redact_secrets_str(l), 180))
+                        .filter(|l| !l.is_empty())
+                        .take(3)
+                        .collect();
+                    if !tail.is_empty() {
+                        meta.live_output_tail = Some(tail);
+                    }
+                } else if let Some(out) = v.get("output").and_then(Value::as_str) {
+                    let tail = extract_tail_lines_redacted(out, 3, 180);
+                    if !tail.is_empty() {
+                        meta.live_output_tail = Some(tail);
+                    }
+                }
+            } else {
+                // Never retain file contents from read/edit/write tools in live output tail.
+                meta.live_output_tail = None;
+            }
+            let cmd = v.get("command").and_then(Value::as_str);
+            let fp = v.get("filePath").and_then(Value::as_str);
+            let tgt = v
+                .get("detail")
+                .or_else(|| v.get("target"))
+                .and_then(Value::as_str);
+            let lbl = v
+                .get("toolTitle")
+                .or_else(|| v.get("label"))
+                .and_then(Value::as_str);
+            if !tool.is_empty() {
+                let (verb, detail) = format_opencode_tool_action(tool, cmd, fp, tgt, lbl);
+                meta.current_action_label = Some(verb);
+                meta.current_action_detail = detail;
+            }
+            if let Some(last) = meta.recent_activities.last_mut() {
+                if let Some(d) = &last.detail {
+                    last.detail = Some(clip_clean_chars(&crate::redact_secrets_str(d), 96));
+                }
+            }
+        }
+        "waiting" => {
+            let wk = sanitize_waiting_kind(
+                v.get("waitingKind")
+                    .and_then(Value::as_str)
+                    .unwrap_or("permission"),
+            );
+            let wd = v
+                .get("detail")
+                .or_else(|| v.get("waitingDetail"))
+                .or_else(|| v.get("action"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let redacted = clip_clean_chars(&crate::redact_secrets_str(wd), 140);
+            meta.waiting_kind = Some(wk.to_string());
+            meta.waiting_detail = if redacted.is_empty() {
+                None
+            } else {
+                Some(redacted.clone())
+            };
+            meta.current_action_label = Some(if wk == "question" || wk == "form" {
+                "Input needed".to_string()
+            } else {
+                "Needs approval".to_string()
+            });
+            meta.current_action_detail = if redacted.is_empty() {
+                None
+            } else {
+                Some(redacted)
+            };
+        }
+        "session_error" | "failed" => {
+            if let Some(msg) = v
+                .get("message")
+                .or_else(|| v.get("error"))
+                .and_then(Value::as_str)
+            {
+                let cleaned = clip_clean_chars(&crate::redact_secrets_str(msg), 240);
+                if !cleaned.is_empty() {
+                    meta.failure_summary = Some(cleaned);
+                }
+            } else if let Some(fs) = meta.failure_summary.take() {
+                meta.failure_summary = Some(clip_clean_chars(&crate::redact_secrets_str(&fs), 240));
+            }
+            meta.waiting_kind = None;
+            meta.waiting_detail = None;
+            meta.sub_state = Some("failed".to_string());
+            meta.current_action_label = None;
+            meta.current_action_detail = None;
+        }
+        "idle" | "session_idle" | "finished" | "interrupted" => {
+            meta.waiting_kind = None;
+            meta.waiting_detail = None;
+            if kind == "interrupted"
+                || v.get("outcome").and_then(Value::as_str) == Some("interrupted")
+            {
+                meta.sub_state = Some("interrupted".to_string());
+            } else {
+                meta.sub_state = None;
+            }
+            meta.current_action_label = None;
+            meta.current_action_detail = None;
+        }
+        _ => {}
+    }
+    prune_opencode_meta(&mut mmap, sid);
+}
+
+#[cfg(feature = "sqlite")]
+fn sync_opencode_db_meta(conn: &rusqlite::Connection, raw_sid: &str, awr_sid: &str) {
+    let sess_cols = sqlite_table_columns(conn, "session");
+    let mut db_parent: Option<String> = None;
+    let mut db_model: Option<String> = None;
+    let mut db_tokens: Option<i64> = None;
+    let mut db_compacting = false;
+
+    if !sess_cols.is_empty() {
+        let sel_parent = if sess_cols.contains("parent_id") {
+            "parent_id"
+        } else {
+            "NULL"
+        };
+        let sel_model = if sess_cols.contains("model") {
+            "model"
+        } else {
+            "NULL"
+        };
+        let sel_tin = if sess_cols.contains("tokens_input") {
+            "COALESCE(tokens_input, 0)"
+        } else {
+            "0"
+        };
+        let sel_tout = if sess_cols.contains("tokens_output") {
+            "COALESCE(tokens_output, 0)"
+        } else {
+            "0"
+        };
+        let sel_tcomp = if sess_cols.contains("time_compacting") {
+            "time_compacting"
+        } else {
+            "NULL"
+        };
+        let sql = format!(
+            "SELECT {sel_parent}, {sel_model}, ({sel_tin} + {sel_tout}), {sel_tcomp} FROM session WHERE id = ?1 LIMIT 1"
+        );
+        if let Ok(mut stmt) = conn.prepare(&sql) {
+            let _ = stmt.query_row(rusqlite::params![raw_sid], |row| {
+                db_parent = row.get::<_, Option<String>>(0).ok().flatten();
+                db_model = row.get::<_, Option<String>>(1).ok().flatten();
+                let t = row.get::<_, i64>(2).unwrap_or(0);
+                if t > 0 {
+                    db_tokens = Some(t);
+                }
+                let tc = row.get::<_, Option<i64>>(3).ok().flatten();
+                db_compacting = tc.is_some();
+                Ok(())
+            });
+        }
+    }
+
+    let mut db_todos: Option<Vec<crate::OpenCodeTodoDto>> = None;
+    if let Ok(mut stmt) = conn.prepare_cached(
+        "SELECT content, status, CAST(COALESCE(priority, '') AS TEXT) FROM todo WHERE session_id = ?1 ORDER BY position ASC, time_created ASC LIMIT 16",
+    ) {
+        if let Ok(rows) = stmt.query_map(rusqlite::params![raw_sid], |row| {
+            let content: String = row.get(0)?;
+            let status: String = row.get(1)?;
+            let prio: String = row.get(2)?;
+            Ok(crate::OpenCodeTodoDto {
+                content: clip_clean_chars(&crate::redact_secrets_str(&content), 120),
+                status,
+                priority: if prio.trim().is_empty() { None } else { Some(prio) },
+            })
+        }) {
+            let items: Vec<_> = rows.flatten().filter(|t| !t.content.is_empty()).collect();
+            if !items.is_empty() {
+                db_todos = Some(items);
+            }
+        }
+    }
+
+    let mut db_prompt: Option<String> = None;
+    let mut db_agent_says: Option<String> = None;
+    let mut db_turn_started: Option<String> = None;
+    let mut db_last_tail: Option<Vec<String>> = None;
+
+    if let Ok(mut stmt) = conn.prepare_cached(
+        "SELECT id, data, time_created FROM message WHERE session_id = ?1 ORDER BY time_created DESC LIMIT 12",
+    ) {
+        let mut user_msg_id: Option<String> = None;
+        let mut asst_msg_id: Option<String> = None;
+        if let Ok(rows) = stmt.query_map(rusqlite::params![raw_sid], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2).unwrap_or(0),
+            ))
+        }) {
+            for (mid, data_str, tms) in rows.flatten() {
+                if let Ok(mval) = serde_json::from_str::<Value>(&data_str) {
+                    let role = mval.get("role").and_then(Value::as_str).unwrap_or("");
+                    if role == "user" && user_msg_id.is_none() {
+                        user_msg_id = Some(mid);
+                        if tms > 0 {
+                            db_turn_started = Some(epoch_to_iso_ms(tms));
+                        }
+                    } else if role == "assistant" && asst_msg_id.is_none() {
+                        asst_msg_id = Some(mid);
+                        if db_model.is_none() {
+                            if let Some(m) = mval.get("modelID").and_then(Value::as_str) {
+                                db_model = Some(m.to_string());
+                            }
+                        }
+                        if db_tokens.is_none() {
+                            if let Some(toks) = mval.get("tokens") {
+                                let inp = toks.get("input").and_then(Value::as_i64).unwrap_or(0);
+                                let out = toks.get("output").and_then(Value::as_i64).unwrap_or(0);
+                                if inp + out > 0 {
+                                    db_tokens = Some(inp + out);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(uid) = user_msg_id {
+            if let Ok(mut pstmt) = conn.prepare_cached(
+                "SELECT data FROM part WHERE message_id = ?1 ORDER BY time_created ASC LIMIT 8",
+            ) {
+                if let Ok(prows) = pstmt.query_map(rusqlite::params![uid], |r| r.get::<_, String>(0)) {
+                    for pstr in prows.flatten() {
+                        if let Ok(pv) = serde_json::from_str::<Value>(&pstr) {
+                            if pv.get("type").and_then(Value::as_str) == Some("text") {
+                                if let Some(txt) = pv.get("text").and_then(Value::as_str) {
+                                    let cleaned = clip_clean_chars(&crate::redact_secrets_str(txt), 180);
+                                    if !cleaned.is_empty() {
+                                        db_prompt = Some(cleaned);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(aid) = asst_msg_id {
+            if let Ok(mut pstmt) = conn.prepare_cached(
+                "SELECT data FROM part WHERE message_id = ?1 ORDER BY time_created DESC LIMIT 8",
+            ) {
+                if let Ok(prows) = pstmt.query_map(rusqlite::params![aid], |r| r.get::<_, String>(0)) {
+                    for pstr in prows.flatten() {
+                        if let Ok(pv) = serde_json::from_str::<Value>(&pstr) {
+                            let pt = pv.get("type").and_then(Value::as_str).unwrap_or("");
+                            if pt == "text" && db_agent_says.is_none() {
+                                if let Some(txt) = pv.get("text").and_then(Value::as_str) {
+                                    let cleaned = clip_clean_chars(&crate::redact_secrets_str(txt), 280);
+                                    if !cleaned.is_empty() {
+                                        db_agent_says = Some(cleaned);
+                                    }
+                                }
+                            } else if pt == "tool" && db_last_tail.is_none() {
+                                let tname = pv.get("tool").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+                                let tst = pv.get("state").and_then(|s| s.get("status")).and_then(Value::as_str).unwrap_or("");
+                                if matches!(tname.as_str(), "bash" | "shell" | "task") || tst == "error" {
+                                    if let Some(out) = pv.get("state").and_then(|s| s.get("output")).and_then(Value::as_str) {
+                                        let tail = extract_tail_lines_redacted(out, 3, 180);
+                                        if !tail.is_empty() {
+                                            db_last_tail = Some(tail);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Ok(mut mmap) = crate::opencode_meta_map().lock() {
+        let meta = mmap.entry(awr_sid.to_string()).or_default();
+        meta.last_touched_ms = meta_now_ms();
+        if meta.parent_session_id.is_none() {
+            meta.parent_session_id = db_parent.map(|p| format!("opencode:{p}"));
+        }
+        if meta.model_label.is_none() {
+            meta.model_label = db_model
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| clip_clean_chars(&s, 48));
+        }
+        if meta.context_tokens.is_none() || db_tokens.is_some() {
+            if let Some(t) = db_tokens {
+                meta.context_tokens = Some(t);
+            }
+        }
+        if db_compacting && meta.sub_state.is_none() {
+            meta.sub_state = Some("compacting".to_string());
+        }
+        if db_todos.is_some() {
+            meta.todos = db_todos;
+        }
+        if db_prompt.is_some() {
+            meta.latest_prompt = db_prompt;
+        }
+        if meta.agent_says.is_none() {
+            meta.agent_says = db_agent_says;
+        }
+        if meta.turn_started_at.is_none() {
+            meta.turn_started_at = db_turn_started;
+        }
+        if meta.live_output_tail.is_none() {
+            meta.live_output_tail = db_last_tail;
+        }
+        prune_opencode_meta(&mut mmap, awr_sid);
+    }
+}
+
+fn attach_bounded_git_patches(root_str: &str, head_ok: bool, files: &mut [GitDiffFileStat]) {
+    if files.is_empty() {
+        return;
+    }
+    let has_non_binary = files.iter().take(12).any(|f| !f.binary);
+    if !has_non_binary {
+        return;
+    }
+    let diff_res = if head_ok {
+        run_git_bounded(
+            root_str,
+            &["diff", "--no-color", "--unified=3", "HEAD"],
+            700,
+        )
+    } else {
+        run_git_bounded(
+            root_str,
+            &["diff", "--no-color", "--unified=3", EMPTY_TREE_HASH],
+            700,
+        )
+    };
+    let raw = match diff_res {
+        Some((0, out)) if !out.is_empty() => out,
+        _ => return,
+    };
+
+    let mut per_file: HashMap<String, String> = HashMap::new();
+    let mut cur_path: Option<String> = None;
+    let mut cur_buf = String::new();
+    let mut total_bytes = 0usize;
+    const MAX_PATCH_BYTES_PER_FILE: usize = 4096;
+    const MAX_PATCH_BYTES_TOTAL: usize = 49_152;
+
+    let flush = |path_opt: &mut Option<String>,
+                 buf: &mut String,
+                 map: &mut HashMap<String, String>,
+                 total: &mut usize| {
+        if let Some(p) = path_opt.take() {
+            if !buf.is_empty() && *total < MAX_PATCH_BYTES_TOTAL && map.len() < 12 {
+                let redacted = crate::redact_secrets_str(buf);
+                let clipped: String = if redacted.len() > MAX_PATCH_BYTES_PER_FILE {
+                    let mut s: String = redacted.chars().take(3800).collect();
+                    s.push_str("\n…(truncated)");
+                    s
+                } else {
+                    redacted
+                };
+                *total += clipped.len();
+                map.insert(p, clipped);
+            }
+        }
+        buf.clear();
+    };
+
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("diff --git a/") {
+            flush(&mut cur_path, &mut cur_buf, &mut per_file, &mut total_bytes);
+            if total_bytes >= MAX_PATCH_BYTES_TOTAL || per_file.len() >= 12 {
+                break;
+            }
+            if let Some((_, b_part)) = rest.rsplit_once(" b/") {
+                let cleaned = b_part.trim().trim_matches('"');
+                if let Some(vp) = valid_path_str(cleaned) {
+                    cur_path = Some(vp);
+                }
+            }
+        } else if cur_path.is_some() {
+            if line.starts_with("index ") || line.starts_with("--- ") || line.starts_with("+++ ") {
+                continue;
+            }
+            if cur_buf.len() < MAX_PATCH_BYTES_PER_FILE + 512 {
+                if !cur_buf.is_empty() {
+                    cur_buf.push('\n');
+                }
+                cur_buf.push_str(line);
+            }
+        }
+    }
+    flush(&mut cur_path, &mut cur_buf, &mut per_file, &mut total_bytes);
+
+    for f in files.iter_mut().take(12) {
+        if f.binary {
+            continue;
+        }
+        if let Some(p) = per_file.remove(&f.path) {
+            f.patch = Some(p);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filter_git_diff_for_session_excludes_unrelated_dirty_files() {
+        let root = Path::new(r"C:\repo");
+        let repo_snap = GitDiffSnapshot {
+            branch: Some("main".to_string()),
+            added: 230,
+            deleted: 41139,
+            files_changed: 3,
+            files: vec![
+                GitDiffFileStat {
+                    path: "apps/notch/src/main.rs".to_string(),
+                    added: 16,
+                    deleted: 17,
+                    binary: false,
+                    patch: None,
+                },
+                GitDiffFileStat {
+                    path: "apps/legacy/src/App.tsx".to_string(),
+                    added: 0,
+                    deleted: 41122,
+                    binary: false,
+                    patch: None,
+                },
+                GitDiffFileStat {
+                    path: "logs/idle.log".to_string(),
+                    added: 214,
+                    deleted: 0,
+                    binary: false,
+                    patch: None,
+                },
+            ],
+            truncated: false,
+            computed_at: "2026-12-16T00:00:00Z".to_string(),
+        };
+
+        let empty_scoped = filter_git_diff_for_session(&repo_snap, root, &[]);
+        assert_eq!(empty_scoped.added, 0);
+        assert_eq!(empty_scoped.deleted, 0);
+        assert_eq!(empty_scoped.files_changed, 0);
+        assert_eq!(empty_scoped.branch.as_deref(), Some("main"));
+
+        let session_paths = vec![r"C:\repo\apps\notch\src\main.rs".to_string()];
+        let scoped = filter_git_diff_for_session(&repo_snap, root, &session_paths);
+        assert_eq!(scoped.added, 16);
+        assert_eq!(scoped.deleted, 17);
+        assert_eq!(scoped.files_changed, 1);
+        assert_eq!(scoped.files[0].path, "apps/notch/src/main.rs");
+    }
+
+    #[test]
+    fn enrich_opencode_meta_clears_thinking_on_failed() {
+        let sid = "ses_test_failed_clear";
+        enrich_opencode_meta_from_spool(sid, "prompt", &json!({}), "2026-12-16T10:00:00Z");
+        {
+            let map = crate::opencode_meta_map().lock().unwrap();
+            let m = map.get(sid).unwrap();
+            assert_eq!(m.current_action_label.as_deref(), Some("Thinking"));
+        }
+        enrich_opencode_meta_from_spool(
+            sid,
+            "failed",
+            &json!({"error": "Free usage limit reached"}),
+            "2026-12-16T10:00:01Z",
+        );
+        let map = crate::opencode_meta_map().lock().unwrap();
+        let m = map.get(sid).unwrap();
+        assert_eq!(m.sub_state.as_deref(), Some("failed"));
+        assert_eq!(m.current_action_label, None);
+        assert_eq!(m.current_action_detail, None);
+        assert_eq!(
+            m.failure_summary.as_deref(),
+            Some("Free usage limit reached")
+        );
+    }
+
+    #[test]
+    fn spool_ingest_bounds_lines_respects_cutoff_and_recovers_partial_tail() {
+        use std::io::Write;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("awr-spool-unit-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let spool_path = dir.join("spool.jsonl");
+        let journal_path = dir.join("journal.jsonl");
+        let prev_spool = std::env::var("AWR_OPENCODE_SPOOL").ok();
+        std::env::set_var("AWR_OPENCODE_SPOOL", &spool_path);
+
+        let line = |seq: u64, at: i64, kind: &str, sid: &str, title: &str| -> String {
+            json!({
+                "v": 1, "boot": 42, "seq": seq, "at": at, "type": kind,
+                "sessionID": sid, "title": title
+            })
+            .to_string()
+        };
+        let mut bytes: Vec<u8> = Vec::new();
+        bytes.extend_from_slice(line(1, 1_000, "created", "ses_cut", "Cut").as_bytes());
+        bytes.push(b'\n');
+        bytes.extend_from_slice(line(2, 1_001, "prompt", "ses_cut", "Cut").as_bytes());
+        bytes.push(b'\n');
+        bytes.extend_from_slice(line(3, 1_002, "created", "ses_keep", "Keep").as_bytes());
+        bytes.push(b'\n');
+        bytes.extend_from_slice(&[0xff, 0xfe, b'\n']);
+        bytes.extend_from_slice(b"{\"v\":1,\"pad\":\"");
+        bytes.extend(std::iter::repeat_n(b'a', MAX_SPOOL_LINE_BYTES + 64));
+        bytes.extend_from_slice(b"\"}\n");
+        bytes.extend_from_slice(line(4, 1_003, "prompt", "ses_keep", "Keep").as_bytes());
+        bytes.push(b'\n');
+        let partial = line(5, 1_004, "activity", "ses_keep", "Keep");
+        bytes.extend_from_slice(partial.as_bytes());
+        std::fs::write(&spool_path, &bytes).unwrap();
+        let before_partial_len = bytes.len() as u64 - partial.len() as u64;
+
+        let journal = Journal::open(&journal_path.to_string_lossy()).unwrap();
+        let mut reg = MultiTailRegistry::default();
+        let stats = ingest_opencode_spool(&journal, &mut reg);
+        assert!(
+            stats.errors >= 2,
+            "expected invalid+oversize errors: {stats:?}"
+        );
+        assert!(stats.truncated);
+        assert_eq!(reg.opencode_spool_offset, before_partial_len);
+        let evs = journal.all_events().unwrap();
+        assert!(evs.iter().any(|e| e.session_id == "ses_cut"));
+        assert!(evs.iter().any(|e| e.session_id == "ses_keep"));
+
+        // Complete the partial trailing line and make sure it is consumed on the next poll.
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&spool_path)
+                .unwrap();
+            f.write_all(b"\n").unwrap();
+            f.flush().unwrap();
+        }
+        let _ = ingest_opencode_spool(&journal, &mut reg);
+        assert_eq!(
+            reg.opencode_spool_offset,
+            before_partial_len + partial.len() as u64 + 1
+        );
+
+        // Delete session -> cutoff persisted; simulated restart replays spool from 0.
+        journal.delete_session("ses_cut").unwrap();
+        let cutoff = journal.dismissed_cutoff_ms("ses_cut");
+        assert!(cutoff > 0);
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&spool_path)
+                .unwrap();
+            let future_at = cutoff + 60_000;
+            f.write_all(line(6, future_at, "prompt", "ses_cut", "Cut").as_bytes())
+                .unwrap();
+            f.write_all(b"\n").unwrap();
+            f.flush().unwrap();
+        }
+        let reopened = Journal::open(&journal_path.to_string_lossy()).unwrap();
+        assert!(reopened.dismissed_cutoff_ms("ses_cut") >= cutoff);
+        let mut reg2 = MultiTailRegistry::default();
+        let _ = ingest_opencode_spool(&reopened, &mut reg2);
+        let evs2 = reopened.all_events().unwrap();
+        let cut_events2: Vec<&EventEnvelope> =
+            evs2.iter().filter(|e| e.session_id == "ses_cut").collect();
+        assert!(!cut_events2.is_empty());
+        assert!(
+            cut_events2.iter().all(|e| e.observed_at.as_str() > "2020"),
+            "pre-cutoff spool events must not replay after delete + restart: {cut_events2:?}"
+        );
+        assert!(cut_events2.iter().any(|e| {
+            e.event_type == "session.activity_observed" && e.observed_at.as_str() > "2020"
+        }));
+
+        match prev_spool {
+            Some(v) => std::env::set_var("AWR_OPENCODE_SPOOL", v),
+            None => std::env::remove_var("AWR_OPENCODE_SPOOL"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

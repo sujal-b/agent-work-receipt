@@ -1,0 +1,40 @@
+name: Feature request
+description: Propose a focused improvement
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Agent Work Receipt is notch-only, Windows-only, read-only, and
+        local-first (see `docs/decisions/0006-notch-only-surface.md` and
+        `docs/ARCHITECTURE.md`). Proposals that conflict with those boundaries
+        are out of scope.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or need
+      description: What is hard to do today, and for whom?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed change
+      description: Describe the behavior and where it fits in the notch-only surface.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+  - type: checkboxes
+    id: boundaries
+    attributes:
+      label: Product boundaries
+      options:
+        - label: This proposal stays read-only and does not approve permissions, submit forms, or edit OpenCode data.
+          required: true
+        - label: This proposal keeps the top-screen notch as the only desktop UI surface.
+          required: true
+        - label: I understand the product is Windows-only.
+          required: true

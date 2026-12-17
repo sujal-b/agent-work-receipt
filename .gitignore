@@ -1,0 +1,50 @@
+# Dependencies and build outputs
+node_modules/
+dist/
+target/
+apps/*/target/
+installer/logs/
+installer/awr-opencode-notch-setup.exe
+
+# Test and runtime artifacts
+*.local.*
+.env
+*.log
+*.exe.WebView2/
+EBWebView/
+webview2-profile/
+opencode-spool.jsonl
+opencode-spool.jsonl.*
+
+# Binary artifacts and archives (build outputs, screenshots, packaged installers)
+*.exe
+*.dll
+*.pdb
+*.msi
+*.nupkg
+*.zip
+*.7z
+*.png
+*.jpg
+*.jpeg
+*.gif
+*.webp
+*.ico
+*.icns
+
+# Local databases and journals
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite-journal
+
+# OS and editor clutter
+Thumbs.db
+Desktop.ini
+.DS_Store
+.vscode/
+.idea/
+*.swp

@@ -1,0 +1,83 @@
+name: Bug report
+description: Report a reproducible bug in Agent Work Receipt
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug. **Do not paste secrets, tokens, full
+        journal/spool files, or unredacted OpenCode data.** For security or
+        privacy issues, use GitHub Security Advisories instead of this form.
+  - type: input
+    id: version
+    attributes:
+      label: Agent Work Receipt version / commit
+      placeholder: "0.1.0 or commit SHA"
+    validations:
+      required: true
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - Notch shell (awr-notch)
+        - Daemon (awr-daemon)
+        - OpenCode bridge plugin (awr-bridge.js)
+        - Installer / uninstaller
+        - TypeScript packages / tests
+        - Documentation
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version and architecture
+      placeholder: "Windows 11 24H2 x64"
+    validations:
+      required: true
+  - type: input
+    id: opencode
+    attributes:
+      label: OpenCode version
+      placeholder: "e.g. 2.6.0 (or N/A)"
+    validations:
+      required: true
+  - type: input
+    id: webview2
+    attributes:
+      label: WebView2 Runtime version (if expanded card is involved)
+      placeholder: "e.g. 1.0.3800.47"
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Minimal, deterministic steps; mention whether you used the installer or a source build.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Sanitized diagnostic logs (optional)
+      description: Only paste logs after removing personal paths, session content, and secrets.
+      render: text
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checklist
+      options:
+        - label: I searched existing issues for this problem.
+          required: true
+        - label: I removed secrets and personal data from this report.
+          required: true

@@ -1,0 +1,32 @@
+{
+  "info_200": {
+    "version": "2.5.1",
+    "pid": 2608,
+    "hostname": "dev-host",
+    "urls": [
+      "http://127.0.0.1:28894",
+      "http://192.0.2.10:28894",
+      "https://redacted-tunnel.example.invalid"
+    ],
+    "paths": {
+      "tmp": "C:\\Users\\dev\\AppData\\Local\\Temp\\opencode"
+    },
+    "capabilities": {
+      "persistentPty": true
+    }
+  },
+  "unauthorized_401": {
+    "_tag": "UnauthorizedError",
+    "message": "Authentication required"
+  },
+  "invalid_session_id_400": {
+    "_tag": "InvalidRequestError",
+    "message": "Expected a string starting with \"ses\"\n  at [\"sessionID\"]",
+    "kind": "Params"
+  },
+  "session_not_found_404": {
+    "_tag": "SessionNotFoundError",
+    "sessionID": "ses_00000000000000000000000000",
+    "message": "Session not found: ses_00000000000000000000000000"
+  }
+}

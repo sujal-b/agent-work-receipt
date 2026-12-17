@@ -1,0 +1,33 @@
+{
+  "name": "agent-work-receipt",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Windows top-screen notch and local work-receipt companion for OpenCode.",
+  "license": "MIT",
+  "type": "module",
+  "workspaces": [
+    "packages/*"
+  ],
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "node --test \"packages/*/test/*.test.ts\" \"tests/**/*.test.ts\"",
+    "lint": "eslint packages tests --max-warnings=0",
+    "format:check": "prettier --check .",
+    "format": "prettier --write .",
+    "build": "node scripts/build.mjs",
+    "installer": "node installer/build.mjs",
+    "smoke:installer": "node installer/smoke-installer.mjs",
+    "audit": "npm audit --audit-level=moderate"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.0.0",
+    "@types/node": "^24.19.5",
+    "eslint": "^9.0.0",
+    "prettier": "^3.0.0",
+    "typescript": "^5.9.0",
+    "typescript-eslint": "^8.0.0"
+  }
+}

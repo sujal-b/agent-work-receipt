@@ -1,0 +1,289 @@
+{
+  "active_idle": {
+    "data": {}
+  },
+  "active_single": {
+    "data": {
+      "ses_d84efaf69ffeQoq44OqtYuBiar": {
+        "type": "running"
+      }
+    }
+  },
+  "active_concurrent_multi": {
+    "data": {
+      "ses_d84ef1199ffeaKTPpE16mH8QI8": {
+        "type": "running"
+      },
+      "ses_d84ef115fffe55kOPiXffw71Bb": {
+        "type": "running"
+      }
+    }
+  },
+  "session_list_page": {
+    "data": [
+      {
+        "id": "ses_d84ee52e7ffeuf7NThgYQpFB2g",
+        "projectID": "8301791e3559fc08a1e1ae70d50620af4cc1f0e6",
+        "model": {
+          "id": "muse-ember-1.1-free",
+          "providerID": "opencode",
+          "variant": "default"
+        },
+        "cost": 0,
+        "tokens": {
+          "input": 3605,
+          "output": 176,
+          "reasoning": 592,
+          "cache": {
+            "read": 20572,
+            "write": 0
+          }
+        },
+        "outcome": "succeeded",
+        "time": {
+          "created": 1797361085722,
+          "updated": 1797361115853,
+          "busy": 1797361114606,
+          "idle": 1797361115857,
+          "archived": 1797361085732
+        },
+        "title": "SubagentProbe",
+        "location": {
+          "directory": "C:\\Users\\dev\\AppData\\Local\\Temp\\oc-git-w0Bhoq"
+        }
+      },
+      {
+        "id": "ses_d84ee21c0ffe1L5LzjdOmy7hq8",
+        "parentID": "ses_d84ee52e7ffeuf7NThgYQpFB2g",
+        "projectID": "8301791e3559fc08a1e1ae70d50620af4cc1f0e6",
+        "agent": "general",
+        "model": {
+          "id": "muse-ember-1.1-free",
+          "providerID": "opencode",
+          "variant": "default"
+        },
+        "cost": 0,
+        "tokens": {
+          "input": 2968,
+          "output": 98,
+          "reasoning": 102,
+          "cache": {
+            "read": 10472,
+            "write": 0
+          }
+        },
+        "outcome": "succeeded",
+        "time": {
+          "created": 1797361098306,
+          "updated": 1797361114589,
+          "busy": 1797361098323,
+          "idle": 1797361114595
+        },
+        "title": "Read tracked.txt",
+        "location": {
+          "directory": "C:\\Users\\dev\\AppData\\Local\\Temp\\oc-git-w0Bhoq"
+        }
+      },
+      {
+        "id": "ses_d84eddc64ffeqHA1SJ39qH08ha",
+        "projectID": "8301791e3559fc08a1e1ae70d50620af4cc1f0e6",
+        "model": {
+          "id": "nonexistent-model-xyz",
+          "providerID": "opencode",
+          "variant": "default"
+        },
+        "cost": 0,
+        "tokens": {
+          "input": 0,
+          "output": 0,
+          "reasoning": 0,
+          "cache": {
+            "read": 0,
+            "write": 0
+          }
+        },
+        "outcome": "failed",
+        "time": {
+          "created": 1797361116061,
+          "updated": 1797361116080,
+          "busy": 1797361116087,
+          "idle": 1797361116104,
+          "archived": 1797361116071
+        },
+        "title": "BadModelProbe",
+        "location": {
+          "directory": "C:\\Users\\dev\\AppData\\Local\\Temp\\oc-git-w0Bhoq"
+        }
+      }
+    ],
+    "cursor": {
+      "previous": "eyJhbmNob3IiOnsiaWQiOiJzZXNfZDg0ZWU1MmU3ZmZlIn19",
+      "next": "eyJhbmNob3IiOnsiaWQiOiJzZXNfZDg0ZWRkYzY0ZmZlIn19"
+    }
+  },
+  "session_detail_200": {
+    "data": {
+      "id": "ses_d84ee52e7ffeuf7NThgYQpFB2g",
+      "projectID": "8301791e3559fc08a1e1ae70d50620af4cc1f0e6",
+      "model": {
+        "id": "muse-ember-1.1-free",
+        "providerID": "opencode",
+        "variant": "default"
+      },
+      "cost": 0,
+      "tokens": {
+        "input": 3605,
+        "output": 176,
+        "reasoning": 592,
+        "cache": {
+          "read": 20572,
+          "write": 0
+        }
+      },
+      "outcome": "succeeded",
+      "time": {
+        "created": 1797361085722,
+        "updated": 1797361115853,
+        "busy": 1797361114606,
+        "idle": 1797361115857,
+        "archived": 1797361085732
+      },
+      "title": "SubagentProbe",
+      "location": {
+        "directory": "C:\\Users\\dev\\AppData\\Local\\Temp\\oc-git-w0Bhoq"
+      }
+    }
+  },
+  "permission_empty_200": {
+    "data": []
+  },
+  "form_empty_200": {
+    "data": []
+  },
+  "diff_git_modified_200": {
+    "data": [
+      {
+        "file": "tracked.txt",
+        "patch": "diff --git a/tracked.txt b/tracked.txt\nindex a29bdeb..7087bbb 100644\n--- a/tracked.txt\n+++ b/tracked.txt\n@@ -1 +1 @@\n-line1\n+line1-v3\n",
+        "additions": 1,
+        "deletions": 1,
+        "status": "modified"
+      }
+    ]
+  },
+  "diff_non_git_empty_200": {
+    "data": []
+  },
+  "messages_sample_200": {
+    "data": [
+      {
+        "id": "msg_27b10514a001N0q7jW7tNCL8Q5",
+        "time": {
+          "created": 1797360996956
+        },
+        "text": "Read hello.txt using the read tool, then run shell command `echo ok-test` and reply with just DONE.",
+        "files": [],
+        "agents": [],
+        "type": "user"
+      },
+      {
+        "id": "msg_27b1052900018l83zLUqSmIqpr",
+        "time": {
+          "created": 1797360997018,
+          "completed": 1797360999022
+        },
+        "type": "assistant",
+        "agent": "build",
+        "model": {
+          "id": "muse-ember-1.1-free",
+          "providerID": "opencode",
+          "variant": "default"
+        },
+        "content": [
+          {
+            "type": "reasoning",
+            "text": "",
+            "native": {
+              "itemId": "rs_sample",
+              "reasoningEncryptedContent": "[REDACTED_ENCRYPTED_REASONING]"
+            },
+            "time": {
+              "created": 1797360998172,
+              "completed": 1797360998318
+            }
+          },
+          {
+            "type": "text",
+            "text": "Reading hello.txt and running your test command — then I'll reply DONE.",
+            "native": {
+              "itemId": "msg_sample"
+            }
+          },
+          {
+            "type": "tool",
+            "id": "call_01a27b1058aa7781bb617bc55bda81a0",
+            "name": "shell",
+            "executed": false,
+            "native": {
+              "itemId": "fc_sample"
+            },
+            "state": {
+              "status": "completed",
+              "input": {
+                "command": "echo ok-test",
+                "workdir": "C:\\Users\\dev\\AppData\\Local\\Temp\\oc-cap-TIeZwK"
+              },
+              "content": [
+                {
+                  "type": "text",
+                  "text": "ok-test\n"
+                },
+                {
+                  "type": "text",
+                  "text": "Exit code: 0"
+                }
+              ],
+              "metadata": {
+                "status": "completed",
+                "truncated": false,
+                "exit": 0
+              }
+            },
+            "time": {
+              "created": 1797360998704,
+              "ran": 1797360998706,
+              "completed": 1797360999019
+            }
+          }
+        ],
+        "snapshot": "fd3e296064fe1c73e3e5044375f9791c7c1e045c",
+        "finish": "tool-calls",
+        "native": {
+          "responseId": "resp_sample"
+        },
+        "cost": 0,
+        "tokens": {
+          "input": 2544,
+          "output": 116,
+          "reasoning": 43,
+          "cache": {
+            "read": 4980,
+            "write": 0
+          }
+        }
+      },
+      {
+        "id": "msg_27b105ec6001idle0000000001",
+        "time": {
+          "created": 1797361000135
+        },
+        "type": "idle",
+        "outcome": "succeeded"
+      }
+    ],
+    "cursor": {
+      "previous": "eyJpZCI6Im1zZ18yN2IxMDUxNGEwMDEifQ",
+      "next": "eyJpZCI6Im1zZ18yN2IxMDVlYzYwMDEifQ"
+    }
+  }
+}

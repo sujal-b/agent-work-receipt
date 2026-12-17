@@ -1,0 +1,9 @@
+node_modules
+dist
+target
+apps/*/target
+package-lock.json
+apps/notch/notch.html
+apps/notch/shim.js
+plugins/opencode/awr-bridge.js
+*.md
