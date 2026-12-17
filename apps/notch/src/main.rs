@@ -540,9 +540,29 @@ struct WindowCompositionAttributeData {
     size_of_data: usize,
 }
 
-#[link(name = "user32")]
-extern "system" {
-    fn SetWindowCompositionAttribute(hwnd: HWND, data: *mut WindowCompositionAttributeData) -> i32;
+type SetWindowCompositionAttributeFn =
+    unsafe extern "system" fn(HWND, *mut WindowCompositionAttributeData) -> i32;
+
+fn resolve_set_window_composition_attribute() -> Option<SetWindowCompositionAttributeFn> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleHandleW(lp_module_name: *const u16) -> *mut c_void;
+        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *const c_void;
+    }
+    unsafe {
+        let hmod = GetModuleHandleW(w!("user32.dll").as_ptr());
+        if hmod.is_null() {
+            return None;
+        }
+        let proc = GetProcAddress(hmod, c"SetWindowCompositionAttribute".as_ptr().cast::<u8>());
+        if proc.is_null() {
+            return None;
+        }
+        Some(std::mem::transmute::<
+            *const c_void,
+            SetWindowCompositionAttributeFn,
+        >(proc))
+    }
 }
 
 fn glass_dwm(hwnd: HWND) -> std::result::Result<(), i32> {
@@ -611,7 +631,10 @@ fn glass_accent(hwnd: HWND) -> std::result::Result<(), u32> {
         data: &mut policy as *mut AccentPolicy as *mut c_void,
         size_of_data: std::mem::size_of::<AccentPolicy>(),
     };
-    let ok = unsafe { SetWindowCompositionAttribute(hwnd, &mut data) };
+    let Some(set_wca) = resolve_set_window_composition_attribute() else {
+        return Err(127);
+    };
+    let ok = unsafe { set_wca(hwnd, &mut data) };
     if ok != 0 {
         Ok(())
     } else {
