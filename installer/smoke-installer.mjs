@@ -1,6 +1,14 @@
 import { spawn, spawnSync, execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -10,7 +18,7 @@ const setupExe = path.join(here, "AgentWorkReceipt-Setup.exe");
 const pipeName = "agent-work-receipt-installer-smoke";
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-const tmpRoot = mkdtempSync(path.join(tmpdir(), "awr-installer-smoke-"));
+const tmpRoot = realpathSync.native(mkdtempSync(path.join(tmpdir(), "awr-installer-smoke-")));
 const installDir = path.join(tmpRoot, "install");
 const fakeProfile = path.join(tmpRoot, "fake-profile");
 const journalPath = path.join(tmpRoot, "journal.sqlite");
@@ -679,6 +687,10 @@ try {
   const setupCheck = runSetup(["-Check", "-Silent", "-InstallDir", setupDir]);
   check("setup.ps1 -Check exit 0", setupCheck.status === 0, setupCheck.stdout.trim());
   check("setup.ps1 -Check reports SETUP_CHECK=ok", setupCheck.stdout.includes("SETUP_CHECK=ok"));
+  check(
+    "setup.ps1 -Check reports plugin status",
+    setupCheck.stdout.includes("AWR_OPENCODE_PLUGIN="),
+  );
   const setupUninstall = runSetup(["-Uninstall", "-Silent", "-InstallDir", setupDir]);
   console.log(`setup uninstall exit=${setupUninstall.status}`);
   check("setup.ps1 -Uninstall exit 0", setupUninstall.status === 0);
