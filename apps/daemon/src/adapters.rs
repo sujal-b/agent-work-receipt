@@ -1261,7 +1261,7 @@ fn prune_hash_map<T>(map: &mut HashMap<String, T>, keep: usize) {
 
 fn find_git_root(dir: &Path) -> Option<PathBuf> {
     let dir_str = dir.to_string_lossy().into_owned();
-    if let Some((0, out)) = run_git_bounded(&dir_str, &["rev-parse", "--show-toplevel"], 400) {
+    if let Some((0, out)) = run_git_bounded(&dir_str, &["rev-parse", "--show-toplevel"], 1500) {
         let top = out.trim();
         if !top.is_empty() {
             return Some(PathBuf::from(top));
@@ -1474,11 +1474,11 @@ fn build_git_diff_snapshot(
     root_str: &str,
     paths: &[String],
 ) -> Option<GitDiffSnapshot> {
-    let branch = match run_git_bounded(root_str, &["rev-parse", "--abbrev-ref", "HEAD"], 400) {
+    let branch = match run_git_bounded(root_str, &["rev-parse", "--abbrev-ref", "HEAD"], 1500) {
         Some((0, out)) => {
             let b = out.trim().to_string();
             if b.is_empty() || b == "HEAD" {
-                run_git_bounded(root_str, &["symbolic-ref", "--short", "HEAD"], 350)
+                run_git_bounded(root_str, &["symbolic-ref", "--short", "HEAD"], 1500)
                     .and_then(|(c, s)| {
                         if c == 0 {
                             Some(s.trim().to_string())
@@ -1491,7 +1491,7 @@ fn build_git_diff_snapshot(
                 Some(b)
             }
         }
-        _ => run_git_bounded(root_str, &["symbolic-ref", "--short", "HEAD"], 350)
+        _ => run_git_bounded(root_str, &["symbolic-ref", "--short", "HEAD"], 1500)
             .and_then(|(c, s)| {
                 if c == 0 {
                     Some(s.trim().to_string())
@@ -1503,16 +1503,16 @@ fn build_git_diff_snapshot(
     };
 
     let head_ok = matches!(
-        run_git_bounded(root_str, &["rev-parse", "--verify", "HEAD"], 300),
+        run_git_bounded(root_str, &["rev-parse", "--verify", "HEAD"], 1500),
         Some((0, _))
     );
     let mut numstat_result = if head_ok {
-        run_git_bounded(root_str, &["diff", "--numstat", "HEAD"], 750)
+        run_git_bounded(root_str, &["diff", "--numstat", "HEAD"], 2000)
     } else {
-        run_git_bounded(root_str, &["diff", "--numstat", EMPTY_TREE_HASH], 600)
+        run_git_bounded(root_str, &["diff", "--numstat", EMPTY_TREE_HASH], 2000)
     };
     if head_ok && !matches!(numstat_result, Some((0, _))) {
-        numstat_result = run_git_bounded(root_str, &["diff", "--cached", "--numstat"], 600);
+        numstat_result = run_git_bounded(root_str, &["diff", "--cached", "--numstat"], 2000);
     }
     let numstat_raw = match numstat_result {
         Some((0, out)) => out,
@@ -1586,71 +1586,105 @@ fn build_git_diff_snapshot(
     })
 }
 
-fn normalize_path_for_git_match(root: &Path, raw: &str) -> String {
-    let trimmed = raw.trim();
-    let rel = if let Ok(stripped) = Path::new(trimmed).strip_prefix(root) {
-        stripped.to_string_lossy().into_owned()
-    } else {
-        let root_s = root.to_string_lossy().replace('\\', "/");
-        let norm_s = trimmed.replace('\\', "/");
-        let root_trim = root_s.trim_end_matches('/');
-        if cfg!(windows) {
-            if norm_s
-                .to_ascii_lowercase()
-                .starts_with(&format!("{}/", root_trim.to_ascii_lowercase()))
-            {
-                norm_s[root_trim.len() + 1..].to_string()
-            } else {
-                norm_s
-            }
-        } else if let Some(rest) = norm_s.strip_prefix(&format!("{root_trim}/")) {
-            rest.to_string()
-        } else {
-            norm_s
+fn strip_verbatim_prefix(p: PathBuf) -> PathBuf {
+    let s = p.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        if let Some(unc) = rest.strip_prefix("UNC\\") {
+            return PathBuf::from(format!(r"\\{unc}"));
         }
+        return PathBuf::from(rest);
+    }
+    p
+}
+
+fn canonicalize_best_effort(path: &Path) -> Option<PathBuf> {
+    if let Ok(c) = std::fs::canonicalize(path) {
+        return Some(strip_verbatim_prefix(c));
+    }
+    let mut cur = path.to_path_buf();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while let Some(name) = cur.file_name().map(|n| n.to_os_string()) {
+        tail.push(name);
+        if !cur.pop() {
+            return None;
+        }
+        if let Ok(mut base) = std::fs::canonicalize(&cur) {
+            base = strip_verbatim_prefix(base);
+            for seg in tail.into_iter().rev() {
+                base.push(seg);
+            }
+            return Some(base);
+        }
+    }
+    None
+}
+
+fn strip_lexical_root(root: &Path, raw_path: &Path, raw_str: &str) -> Option<String> {
+    if let Ok(stripped) = raw_path.strip_prefix(root) {
+        return Some(stripped.to_string_lossy().into_owned());
+    }
+    let root_s = root.to_string_lossy().replace('\\', "/");
+    let norm_s = raw_str.replace('\\', "/");
+    let root_trim = root_s.trim_end_matches('/');
+    if cfg!(windows) {
+        if norm_s
+            .to_ascii_lowercase()
+            .starts_with(&format!("{}/", root_trim.to_ascii_lowercase()))
+        {
+            return Some(norm_s[root_trim.len() + 1..].to_string());
+        }
+    } else if let Some(rest) = norm_s.strip_prefix(&format!("{root_trim}/")) {
+        return Some(rest.to_string());
+    }
+    None
+}
+
+fn strip_git_root_rel(root: &Path, canon_root: Option<&Path>, raw: &str) -> (String, bool) {
+    let trimmed = raw.trim();
+    let raw_path = Path::new(trimmed);
+    let (rel, inside) = if let Some(r) = strip_lexical_root(root, raw_path, trimmed) {
+        (r, true)
+    } else if raw_path.is_absolute() {
+        // Resolve 8.3 short names (e.g. RUNNER~1 vs runneradmin) and junctions against git toplevel.
+        let resolved_root = canon_root
+            .map(Path::to_path_buf)
+            .or_else(|| canonicalize_best_effort(root));
+        if let (Some(cr), Some(cp)) = (resolved_root, canonicalize_best_effort(raw_path)) {
+            let cp_str = cp.to_string_lossy().into_owned();
+            if let Some(r) = strip_lexical_root(&cr, &cp, &cp_str) {
+                (r, true)
+            } else {
+                (trimmed.replace('\\', "/"), false)
+            }
+        } else {
+            (trimmed.replace('\\', "/"), false)
+        }
+    } else {
+        (trimmed.replace('\\', "/"), true)
     };
     let unified = rel.replace('\\', "/");
     let no_dot = unified.strip_prefix("./").unwrap_or(&unified);
+    (no_dot.to_string(), inside)
+}
+
+fn normalize_path_for_git_match(root: &Path, canon_root: Option<&Path>, raw: &str) -> String {
+    let (rel, _) = strip_git_root_rel(root, canon_root, raw);
     if cfg!(windows) {
-        no_dot.to_ascii_lowercase()
+        rel.to_ascii_lowercase()
     } else {
-        no_dot.to_string()
+        rel
     }
 }
 
-fn relative_path_in_root(root: &Path, raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+fn relative_path_in_root(root: &Path, canon_root: Option<&Path>, raw: &str) -> Option<String> {
+    if raw.trim().is_empty() {
         return None;
     }
-    let rel = if let Ok(stripped) = Path::new(trimmed).strip_prefix(root) {
-        stripped.to_string_lossy().into_owned()
-    } else {
-        let root_s = root.to_string_lossy().replace('\\', "/");
-        let norm_s = trimmed.replace('\\', "/");
-        let root_trim = root_s.trim_end_matches('/');
-        if cfg!(windows) {
-            if norm_s
-                .to_ascii_lowercase()
-                .starts_with(&format!("{}/", root_trim.to_ascii_lowercase()))
-            {
-                norm_s[root_trim.len() + 1..].to_string()
-            } else if Path::new(trimmed).is_absolute() {
-                return None;
-            } else {
-                norm_s
-            }
-        } else if let Some(rest) = norm_s.strip_prefix(&format!("{root_trim}/")) {
-            rest.to_string()
-        } else if Path::new(trimmed).is_absolute() {
-            return None;
-        } else {
-            norm_s
-        }
-    };
-    let unified = rel.replace('\\', "/");
-    let no_dot = unified.strip_prefix("./").unwrap_or(&unified);
-    valid_path_str(no_dot)
+    let (rel, inside) = strip_git_root_rel(root, canon_root, raw);
+    if !inside {
+        return None;
+    }
+    valid_path_str(&rel)
 }
 
 fn filter_git_diff_for_session(
@@ -1669,26 +1703,28 @@ fn filter_git_diff_for_session(
             computed_at: repo_snap.computed_at.clone(),
         };
     }
+    let canon_root = canonicalize_best_effort(root);
+    let canon_ref = canon_root.as_deref();
     let allowed: HashSet<String> = session_paths
         .iter()
-        .map(|p| normalize_path_for_git_match(root, p))
+        .map(|p| normalize_path_for_git_match(root, canon_ref, p))
         .collect();
     let mut files: Vec<GitDiffFileStat> = repo_snap
         .files
         .iter()
-        .filter(|f| allowed.contains(&normalize_path_for_git_match(root, &f.path)))
+        .filter(|f| allowed.contains(&normalize_path_for_git_match(root, canon_ref, &f.path)))
         .cloned()
         .collect();
     let mut seen: HashSet<String> = files
         .iter()
-        .map(|f| normalize_path_for_git_match(root, &f.path))
+        .map(|f| normalize_path_for_git_match(root, canon_ref, &f.path))
         .collect();
     let root_str = root.to_string_lossy().into_owned();
     for raw_p in session_paths.iter().take(24) {
-        let Some(rel) = relative_path_in_root(root, raw_p) else {
+        let Some(rel) = relative_path_in_root(root, canon_ref, raw_p) else {
             continue;
         };
-        let norm_key = normalize_path_for_git_match(root, &rel);
+        let norm_key = normalize_path_for_git_match(root, canon_ref, &rel);
         if seen.contains(&norm_key) {
             continue;
         }
@@ -1795,7 +1831,7 @@ fn corroborate_git_workspaces(journal: &Journal, reg: &mut MultiTailRegistry) ->
         let stamp_ms = git_index_stamp_ms(root);
         let snap_key = format!("root::{root_key}");
         let Some((code, raw)) =
-            run_git_bounded(root_str, &["status", "--porcelain=v1", "-uall"], 750)
+            run_git_bounded(root_str, &["status", "--porcelain=v1", "-uall"], 2000)
         else {
             continue;
         };
@@ -3272,13 +3308,13 @@ fn attach_bounded_git_patches(root_str: &str, head_ok: bool, files: &mut [GitDif
         run_git_bounded(
             root_str,
             &["diff", "--no-color", "--unified=3", "HEAD"],
-            700,
+            2000,
         )
     } else {
         run_git_bounded(
             root_str,
             &["diff", "--no-color", "--unified=3", EMPTY_TREE_HASH],
-            700,
+            2000,
         )
     };
     let raw = match diff_res {
@@ -3401,6 +3437,69 @@ mod tests {
         assert_eq!(scoped.deleted, 17);
         assert_eq!(scoped.files_changed, 1);
         assert_eq!(scoped.files[0].path, "apps/notch/src/main.rs");
+    }
+
+    #[test]
+    fn filter_git_diff_for_session_matches_canonical_verbatim_and_deleted_paths() {
+        let uniq = format!(
+            "awr-canon-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let base = std::env::temp_dir().join(uniq);
+        let repo = base.join("repo");
+        let nested = repo.join("src");
+        std::fs::create_dir_all(&nested).unwrap();
+        let existing_file = nested.join("mod_0.ts");
+        std::fs::write(&existing_file, "export const x = 1;\n").unwrap();
+
+        let canon_repo = std::fs::canonicalize(&repo).unwrap();
+        let verbatim_existing = std::fs::canonicalize(&existing_file)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let deleted_file = repo.join("src").join("deleted.ts");
+
+        let repo_snap = GitDiffSnapshot {
+            branch: Some("main".to_string()),
+            added: 5,
+            deleted: 2,
+            files_changed: 2,
+            files: vec![
+                GitDiffFileStat {
+                    path: "src/mod_0.ts".to_string(),
+                    added: 5,
+                    deleted: 0,
+                    binary: false,
+                    patch: None,
+                },
+                GitDiffFileStat {
+                    path: "src/deleted.ts".to_string(),
+                    added: 0,
+                    deleted: 2,
+                    binary: false,
+                    patch: None,
+                },
+            ],
+            truncated: false,
+            computed_at: "2026-12-16T00:00:00Z".to_string(),
+        };
+
+        let scoped = filter_git_diff_for_session(
+            &repo_snap,
+            &canon_repo,
+            &[
+                verbatim_existing,
+                deleted_file.to_string_lossy().into_owned(),
+            ],
+        );
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(scoped.files_changed, 2);
+        assert_eq!(scoped.added, 5);
+        assert_eq!(scoped.deleted, 2);
     }
 
     #[test]
