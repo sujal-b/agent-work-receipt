@@ -1,22 +1,36 @@
+<div align="center">
+
 # OpenCode Notch — Agent Work Receipt
 
-A quiet, local-first **Windows** top-screen notch and work-receipt companion for
-[OpenCode](https://opencode.ai).
+**A quiet, local-first Windows top-screen notch and work-receipt companion for [OpenCode](https://opencode.ai).**
 
-It sits unobtrusively at the top edge of your screen so you can see when an
-OpenCode CLI session needs approval, whether tests actually ran or went stale
-after later edits, and expand a structured receipt with git diffs and copyable
-handoff notes — without terminal switching, steering your agent, or sending
-anything off your machine.
+<p>
+  Know when an OpenCode CLI session needs approval, whether tests actually ran or went stale after later edits, and expand a structured receipt with git diffs and copyable handoff notes — without terminal switching, steering your agent, or sending anything off your machine.
+</p>
 
-**Who this is for:** developers running [OpenCode](https://opencode.ai) CLI
-tasks in the background or across multiple repos who want lightweight
-peripheral awareness and honest, observed check evidence instead of trusting an
-agent's `"Done!"` summary.
+<p>
+  <a href="INSTALL.md"><img src="https://img.shields.io/badge/Windows-10%2F11%20x64-0c0c0e?style=flat-square&logo=windows&logoColor=f4f4f5&labelColor=18181b" alt="Windows 10/11 x64"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-0c0c0e?style=flat-square&labelColor=18181b" alt="MIT License"></a>
+  <a href="docs/ARCHITECTURE.md"><img src="https://img.shields.io/badge/Stack-Rust%20%C2%B7%20Direct2D%20%C2%B7%20WebView2-0c0c0e?style=flat-square&labelColor=18181b" alt="Rust, Direct2D, WebView2"></a>
+  <a href="docs/decisions/0006-notch-only-surface.md"><img src="https://img.shields.io/badge/Surface-Notch--only%20%C2%B7%20Read--only-0c0c0e?style=flat-square&labelColor=18181b" alt="Notch-only and Read-only"></a>
+</p>
 
-**Scope:** the top-screen notch is the sole product UI surface
-([Decision 0006](docs/decisions/0006-notch-only-surface.md)). Windows 10/11
-x64 only.
+<p>
+  <a href="#at-a-glance">At a glance</a> &nbsp;·&nbsp;
+  <a href="#what-it-does">What it does</a> &nbsp;·&nbsp;
+  <a href="#install">Install</a> &nbsp;·&nbsp;
+  <a href="docs/ARCHITECTURE.md">Architecture</a> &nbsp;·&nbsp;
+  <a href="docs/decisions/0006-notch-only-surface.md">Decision 0006</a>
+</p>
+
+</div>
+
+<br>
+
+| | |
+|---|---|
+| **Who it's for** | Developers running [OpenCode](https://opencode.ai) CLI tasks in the background or across multiple repos who want lightweight peripheral awareness and honest, observed check evidence instead of trusting an agent's `"Done!"` summary. |
+| **Hard boundary** | **Read-only & local-only.** Never approves permissions, edits OpenCode configuration, or sends anything off your machine. The top-screen notch is the sole product UI surface ([Decision 0006](docs/decisions/0006-notch-only-surface.md)); Windows 10/11 x64 only. |
 
 ---
 
