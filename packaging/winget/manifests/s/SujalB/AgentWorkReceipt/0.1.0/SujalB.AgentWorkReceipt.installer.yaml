@@ -10,9 +10,7 @@ InstallModes:
 UpgradeBehavior: install
 Installers:
   - Architecture: x64
-    # PLACEHOLDER: replace with the SHA-256 of the published AgentWorkReceipt-Setup.exe
-    # from the v0.1.0 release's SHA256SUMS.txt before submitting to winget-pkgs.
-    InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
+    InstallerSha256: C8565A82DDAD52D4FDA58019DA5D89A0E10534F259B5B27BD0F41E2D0B76546B
     InstallerUrl: https://github.com/sujal-b/agent-work-receipt/releases/download/v0.1.0/AgentWorkReceipt-Setup.exe
     InstallerSwitches:
       Silent: /S
