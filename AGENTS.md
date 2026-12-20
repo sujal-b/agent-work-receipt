@@ -9,32 +9,41 @@ Humans: start with [README.md](README.md) and [INSTALL.md](INSTALL.md).
 
 ## Fast path for agents
 
-You do not need to read the whole repo to set it up. From the repo root in
-PowerShell:
+You do not need to read the whole repo to install it. From the repo root in
+PowerShell, check first, then use the prebuilt release:
 
 ```powershell
-# Build from source and install per-user, no prompts, no plugin, no startup, no launch:
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\setup.ps1 -Silent
-
-# Verify the installed app (exit 0 = ok):
+# Check whether the app is already installed (exit 0 = ok):
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\setup.ps1 -Check
 
+# Install the latest published release for the current user:
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\setup.ps1 -Silent -FromRelease
+
 # Opt in explicitly to the optional pieces, then launch:
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\setup.ps1 -Silent -Plugin -Startup -Launch
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\setup.ps1 -Silent -FromRelease -Plugin -Startup -Launch
 
 # Remove the app:
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\setup.ps1 -Silent -Uninstall
 ```
 
+- `-FromRelease` downloads `AgentWorkReceipt-Setup.exe` and
+  `SHA256SUMS.txt` from the latest GitHub release
+  (`https://github.com/sujal-b/agent-work-receipt/releases/latest`), verifies
+  the SHA-256, and runs the installer. It needs no Node.js, Rust, MSVC/Visual
+  Studio Build Tools, Windows SDK, or NSIS.
+- **Do not install Rust, MSVC/Visual Studio Build Tools, the Windows SDK,
+  Node.js, or NSIS just to install this app for an end user.** Those are
+  contributor build tools only.
+- If the release is unavailable (404, not published yet, or offline), stop and
+  report "release unavailable" to the user. Do not fall back to a source build
+  unless the user explicitly asked for a contributor/source build.
 - Call `scripts\setup.ps1` directly with arguments instead of `setup.cmd`:
   `setup.cmd` with no arguments pauses at the end when double-clicked.
-- Requirements for a source build: Windows 10/11 x64, Node.js 24+, Rust stable
-  (`cargo`/`rustc`), NSIS 3.x (`makensis`). `-SkipBuild` reuses an existing
-  `installer\AgentWorkReceipt-Setup.exe` and skips those toolchain checks.
 - In unattended/silent mode the safe defaults are: **no** OpenCode plugin
   without `-Plugin`, **no** startup entry without `-Startup`, **no** launch
   without `-Launch`. A Desktop shortcut is created unless `-NoShortcut` is
-  passed.
+  passed. In interactive/new-user setup the user chooses about the plugin;
+  unattended setup never copies it without `-Plugin`.
 - `-Silent` suppresses step chatter but still prints final status lines.
   Machine-readable markers: `SETUP_RESULT=ok|failed|uninstalled|cancelled`
   (or `missing-prerequisites`), `SETUP_FAILED <reason>`, `SETUP_CHECK=ok|not-installed`.
@@ -44,6 +53,25 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\setup.ps1 -Silen
 
 Only run setup when the user asked you to install or modify this machine. If
 you are reviewing or changing the code, use the build/test commands below.
+
+## Contributor/source build (not for end-user installs)
+
+Only use this path when the user explicitly asked to build from source or
+develop the repo. Requirements: Windows 10/11 x64, Node.js 24+, Rust stable
+(`cargo`/`rustc`), MSVC C++ build tools plus the Windows 10/11 SDK, and NSIS
+3.x (`makensis`).
+
+```powershell
+# Build from source and install per-user, no prompts, no plugin, no startup, no launch:
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\setup.ps1 -Silent
+
+# Reuse an existing installer\AgentWorkReceipt-Setup.exe:
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\setup.ps1 -Silent -SkipBuild
+```
+
+`scripts/build.mjs` and `installer/build.mjs` use only Node built-ins, so a
+normal source install does not need `npm ci`; run `npm ci` only for the
+contributor checks/tests below.
 
 ## Hard rules: protect real user data
 

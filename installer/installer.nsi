@@ -33,21 +33,31 @@ VIAddVersionKey /LANG=1033 "ProductVersion" "${APP_VERSION}"
 VIAddVersionKey /LANG=1033 "LegalCopyright" "MIT License"
 
 !define MUI_ABORTWARNING
-!define MUI_WELCOMEPAGE_TITLE "Agent Work Receipt"
-!define MUI_WELCOMEPAGE_TEXT "A quiet notch for OpenCode on Windows.$\r$\n$\r$\nIt shows what your sessions are doing, what was observed, and what still needs you - without taking over your screen. Everything stays on this PC: no account, telemetry, or cloud service.$\r$\n$\r$\nSetup installs for the current user only (no administrator rights)."
-!define MUI_FINISHPAGE_RUN "$INSTDIR\awr-notch.exe"
-!define MUI_FINISHPAGE_RUN_TEXT "Launch Agent Work Receipt now"
-!define MUI_FINISHPAGE_TEXT "Agent Work Receipt is installed. Click the notch at the top of your screen to open the receipt.$\r$\n$\r$\nIf you installed the OpenCode bridge plugin, restart OpenCode and start a session. You can add, check, or remove the plugin later from the Start Menu folder.$\r$\n$\r$\nEverything stays on this PC: no account, telemetry, or cloud service."
-!insertmacro MUI_PAGE_WELCOME
+
+; Two-step express flow: choose components, then install. There is no Welcome,
+; Directory, or Finish page. On a successful interactive install the installer
+; closes itself and launches the notch from .onInstSuccess below. Silent
+; installs (setup.ps1, winget, smoke tests) stay quiet and never launch.
+!define MUI_PAGE_HEADER_TEXT "Install Agent Work Receipt"
+!define MUI_PAGE_HEADER_SUBTEXT "One click for this Windows user. No administrator rights."
+!define MUI_COMPONENTSPAGE_TEXT_TOP "Installs for this user only - no admin rights. The notch and local daemon are required; Desktop, Start with Windows, and the OpenCode plugin are optional. Everything stays on this PC. The expanded card needs WebView2 Runtime; the native notch works without it."
 !insertmacro MUI_PAGE_COMPONENTS
-!insertmacro MUI_PAGE_DIRECTORY
+!define MUI_INSTFILESPAGE_FINISHHEADER_TEXT "Agent Work Receipt is installed"
+!define MUI_INSTFILESPAGE_FINISHHEADER_SUBTEXT "Starting the notch at the top of your screen."
 !insertmacro MUI_PAGE_INSTFILES
-!insertmacro MUI_PAGE_FINISH
 
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
 
 !insertmacro MUI_LANGUAGE "English"
+
+; Optional release-workflow hook: when build.mjs is told the signing
+; certificate is configured it passes /DAWR_SIGN_UNINSTALLER=1, and this runs
+; packaging/signing/sign-artifact.ps1 on the generated uninstaller before it is
+; embedded into AgentWorkReceipt-Setup.exe. Local/CI builds never define it.
+!ifdef AWR_SIGN_UNINSTALLER
+  !uninstfinalize 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "..\packaging\signing\sign-artifact.ps1" -Path "%1"'
+!endif
 
 Function StopInstalledProcesses
   ; Close running notch windows gracefully first (WM_CLOSE).
@@ -200,6 +210,9 @@ Function .onInit
   ${EndIf}
 
   ${IfNot} ${Silent}
+    ; Interactive express flow: close the installer automatically once the
+    ; installation succeeds (see .onInstSuccess for the launch).
+    SetAutoClose true
     !insertmacro SelectSection ${SecDesktop}
     !insertmacro SelectSection ${SecStartup}
   ${EndIf}
@@ -223,6 +236,7 @@ Function .onInit
 
   ; WebView2 Runtime detection is informational only: the native notch pill
   ; runs without WebView2, while the expanded receipt card needs the runtime.
+  ; Never block the express install with a modal dialog for this.
   StrCpy $R0 ""
   ReadRegStr $R0 HKLM "SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" "pv"
   ${If} $R0 == "0.0.0.0"
@@ -242,18 +256,24 @@ Function .onInit
   ${EndIf}
   ${If} $R0 == ""
     DetailPrint "WebView2 Runtime not detected (detect-only): expanded receipt card needs Microsoft Edge WebView2 Evergreen Runtime; native notch pill still works."
-    ${IfNot} ${Silent}
-      MessageBox MB_ICONEXCLAMATION|MB_OK "Microsoft Edge WebView2 Runtime was not detected.$\r$\n$\r$\nThe native notch pill will work, but the expanded receipt card requires Microsoft Edge WebView2 Runtime (included with Windows 11 and most Windows 10 devices)."
-    ${EndIf}
   ${Else}
     DetailPrint "WebView2 Runtime detected (pv=$R0)."
+  ${EndIf}
+FunctionEnd
+
+Function .onInstSuccess
+  ; Called only after every install section completed successfully; aborted or
+  ; failed installs never reach this. Silent installs (setup.ps1, winget, smoke
+  ; tests) and the uninstaller must never launch the notch.
+  ${IfNot} ${Silent}
+    Exec '"$INSTDIR\${APP_EXE}"'
   ${EndIf}
 FunctionEnd
 
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
   !insertmacro MUI_DESCRIPTION_TEXT ${SecMain} "Installs the Agent Work Receipt notch, local daemon, WebView2 loader, and the bundled OpenCode plugin helper."
   !insertmacro MUI_DESCRIPTION_TEXT ${SecDesktop} "Create a shortcut to Agent Work Receipt on your Desktop."
-  !insertmacro MUI_DESCRIPTION_TEXT ${SecOpenCode} "Recommended if you use OpenCode: copies awr-bridge.js into %USERPROFILE%\.config\opencode\plugins so the notch can show session activity. Restart OpenCode afterwards. Remove it any time with the Start Menu helper."
+  !insertmacro MUI_DESCRIPTION_TEXT ${SecOpenCode} "Optional (opt-in): copies awr-bridge.js into %USERPROFILE%\.config\opencode\plugins so the notch can show session activity. Pre-ticked only when an OpenCode config or data folder is detected. Restart OpenCode afterwards; remove it any time with the Start Menu helper."
   !insertmacro MUI_DESCRIPTION_TEXT ${SecStartup} "Start the notch automatically when you sign in to Windows. Recommended so the notch is there after a reboot; untick to skip."
 !insertmacro MUI_FUNCTION_DESCRIPTION_END
 

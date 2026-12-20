@@ -21,6 +21,10 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const tmpRoot = realpathSync.native(mkdtempSync(path.join(tmpdir(), "awr-installer-smoke-")));
 const installDir = path.join(tmpRoot, "install");
 const fakeProfile = path.join(tmpRoot, "fake-profile");
+const isolatedHome = path.join(tmpRoot, "home");
+const isolatedLocalAppData = path.join(tmpRoot, "localappdata");
+const isolatedXdgDataHome = path.join(tmpRoot, "xdg-data");
+const isolatedOpenCodeDataDir = path.join(tmpRoot, "opencode-data");
 const journalPath = path.join(tmpRoot, "journal.sqlite");
 const spoolPath = path.join(tmpRoot, "opencode-spool.jsonl");
 const shellExe = path.join(installDir, "awr-notch.exe");
@@ -197,6 +201,29 @@ function logText(p) {
   }
 }
 
+const inheritedDiscoveryEnvKeys = new Set([
+  "AWR_RUST_AUTO_DISCOVER",
+  "AWR_RUST_ADAPTERS",
+  "AWR_RUST_WATCH",
+  "AWR_RUST_WATCH_MS",
+]);
+
+function isolateRuntimeEnv(env) {
+  // Keep OpenCode discovery and app data paths inside tmpRoot for the daemon
+  // and notch shell (including any auto-spawned daemon), matching
+  // apps/daemon/smoke-opencode-spool.mjs. Inherited discovery knobs are
+  // cleared so the real environment cannot redirect discovery.
+  env.USERPROFILE = isolatedHome;
+  env.HOME = isolatedHome;
+  env.LOCALAPPDATA = isolatedLocalAppData;
+  env.XDG_DATA_HOME = isolatedXdgDataHome;
+  env.OPENCODE_DATA_DIR = isolatedOpenCodeDataDir;
+  for (const key of Object.keys(env)) {
+    if (inheritedDiscoveryEnvKeys.has(key.toUpperCase())) delete env[key];
+  }
+  return env;
+}
+
 function shellEnvFor(logFile, extra = {}) {
   const env = { ...process.env };
   for (const key of [
@@ -214,10 +241,12 @@ function shellEnvFor(logFile, extra = {}) {
   ]) {
     delete env[key];
   }
+  isolateRuntimeEnv(env);
   env.AWR_RUST_PIPE_NAME = pipeName;
   env.AWR_SHELL_LOG = logFile;
   // Even if the shell decides to auto-spawn its sibling daemon, keep every
-  // data path inside the smoke temp dir instead of the real LOCALAPPDATA.
+  // data path inside the smoke temp dir instead of the real user profile or
+  // LOCALAPPDATA.
   env.AWR_RUST_JOURNAL = journalPath;
   env.AWR_RUST_JOURNAL_BACKEND = "sqlite";
   env.AWR_OPENCODE_SPOOL = spoolPath;
@@ -324,6 +353,12 @@ try {
     !existsSync(path.join(installDir, "launch-awr.cmd")),
   );
   check("no webview2 profile before first launch", !existsSync(profileDir));
+  const postInstallProcs = procsUnderInstallDir();
+  check(
+    "silent install did not auto-launch the notch",
+    postInstallProcs.length === 0,
+    JSON.stringify(postInstallProcs),
+  );
   console.log(`INSTALLED_SIZE_PRELAUNCH_BYTES ${dirSize(installDir)}`);
 
   check("start menu shortcut created", existsSync(startMenuLink));
@@ -463,13 +498,13 @@ try {
   check("helper reinstall exit 0", helperReinstall.status === 0);
   check("helper reinstall restores plugin copy", existsSync(fakePlugin));
 
-  const daemonEnv = {
+  const daemonEnv = isolateRuntimeEnv({
     ...process.env,
     AWR_RUST_JOURNAL: journalPath,
     AWR_RUST_JOURNAL_BACKEND: "sqlite",
     AWR_RUST_PIPE_NAME: pipeName,
     AWR_OPENCODE_SPOOL: spoolPath,
-  };
+  });
   const daemon = spawn(daemonExe, [], { env: daemonEnv, stdio: ["ignore", "pipe", "pipe"] });
   const daemonExit = new Promise((resolve) =>
     daemon.once("exit", (code, signal) => resolve({ code, signal })),

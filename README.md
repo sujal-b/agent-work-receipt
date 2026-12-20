@@ -9,6 +9,10 @@
 </p>
 
 <p>
+  <a href="https://github.com/sujal-b/agent-work-receipt/releases/latest"><img src="https://img.shields.io/badge/Download_for_Windows-2ea44f?style=for-the-badge&logo=windows&logoColor=white" alt="Download for Windows"></a>
+</p>
+
+<p>
   <a href="INSTALL.md"><img src="https://img.shields.io/badge/Windows-10%2F11%20x64-0c0c0e?style=flat-square&logo=windows&logoColor=f4f4f5&labelColor=18181b" alt="Windows 10/11 x64"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-0c0c0e?style=flat-square&labelColor=18181b" alt="MIT License"></a>
   <a href="docs/ARCHITECTURE.md"><img src="https://img.shields.io/badge/Stack-Rust%20%C2%B7%20Direct2D%20%C2%B7%20WebView2-0c0c0e?style=flat-square&labelColor=18181b" alt="Rust, Direct2D, WebView2"></a>
@@ -102,32 +106,55 @@ forms, edits OpenCode configuration, or writes to OpenCode data.
 
 Complete install, update, flag, and uninstall reference: [INSTALL.md](INSTALL.md).
 
-### Option A: Prebuilt Windows installer (recommended — no build tools needed)
+### Install on Windows 10/11 x64
 
-Prebuilt installers are attached to the repository's **Releases** page on GitHub
-(built via [release.yml](.github/workflows/release.yml)). If you cloned this
-repository before a release is published, use
-[Option B](#option-b-one-command-source-setup) below.
+1. Download `AgentWorkReceipt-Setup.exe` from the latest GitHub release:
+   [github.com/sujal-b/agent-work-receipt/releases/latest](https://github.com/sujal-b/agent-work-receipt/releases/latest).
+   Release assets are attached when a release is published.
+2. Run it. Setup is per-user (no administrator rights) and uses a two-screen
+   express flow (options → install): choose the optional pieces, then install.
+   It auto-launches the notch when finished; you can also start it later from
+   the Start Menu. There is no blocking WebView2 popup.
+3. Tick **OpenCode bridge plugin** if you want live sessions (it is pre-ticked
+   when OpenCode is detected), then **restart OpenCode**. The plugin can also be
+   added later from the Start Menu.
 
-1. Download `AgentWorkReceipt-Setup.exe` and `SHA256SUMS.txt` from the latest
-   release.
-2. Verify the SHA-256 checksum (release binaries are not Authenticode-signed by
-   default):
+The default install directory is `%LOCALAPPDATA%\AgentWorkReceipt`. To choose
+another directory from a terminal, pass `/D=<dir>` to the installer (last
+argument) or use `setup.ps1 -FromRelease -InstallDir <dir>`.
 
-   ```powershell
-   Get-FileHash .\AgentWorkReceipt-Setup.exe -Algorithm SHA256
-   ```
+Scripted or AI-agent install from this repo:
 
-3. Run `AgentWorkReceipt-Setup.exe` (per-user, no administrator rights). If
-   Windows SmartScreen warns on an unsigned open-source binary, choose
-   **More info → Run anyway** after verifying the hash or building from source.
-4. Keep **OpenCode bridge plugin** ticked (or run **Install OpenCode Plugin**
-   from the Start Menu afterwards), then **restart OpenCode**.
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\setup.ps1 -Silent -FromRelease
+```
 
-### Option B: One-command source setup (for contributors or AI agents)
+Add `-Plugin`, `-Startup`, and/or `-Launch` only when you explicitly want
+those. `-FromRelease` downloads the installer and `SHA256SUMS.txt`, verifies the
+SHA-256, and runs it without installing Node.js, Rust, MSVC, the Windows SDK,
+or NSIS.
+
+**Checksum (optional audit):** release assets include `SHA256SUMS.txt`. Verify
+with `Get-FileHash .\AgentWorkReceipt-Setup.exe -Algorithm SHA256` and compare
+the hash, or use `setup.ps1 -FromRelease`, which verifies it automatically.
+
+**Signing:** the app binaries and installer are Authenticode-signed when the
+release signing secrets are configured, and unsigned otherwise. Unsigned
+builds may trigger a Windows SmartScreen warning; verify the checksum and
+choose **More info → Run anyway** only if you trust the download.
+
+**Winget:** a winget manifest is prepared under `packaging/winget/` but is not
+yet published to `microsoft/winget-pkgs`. This page will note it once
+`winget install` is available.
+
+### Contributors: build from source
+
+Only needed to develop or build the repository; end users should use the
+release installer above.
 
 Requires **Windows 10/11 x64**, **Node.js 24+**, **Rust stable** (`cargo`,
-`rustc`, `rustfmt`, `clippy`), and **NSIS 3.x** (`makensis`).
+`rustc`, `rustfmt`, `clippy`), **MSVC C++ build tools** plus the **Windows
+10/11 SDK**, and **NSIS 3.x** (`makensis`).
 
 ```powershell
 # Interactive human setup (checks tools, builds, installs, asks about plugin, launches):
@@ -140,13 +167,16 @@ Requires **Windows 10/11 x64**, **Node.js 24+**, **Rust stable** (`cargo`,
 .\setup.cmd -Uninstall
 ```
 
-Using an AI coding assistant? See the conservative unattended flow in
-[INSTALL.md](INSTALL.md#unattended-setup-for-ai-agents) (`scripts\setup.ps1 -Silent`).
+`npm ci` is only needed for contributor checks/tests, not for the install
+itself: `scripts/build.mjs` and `installer/build.mjs` use Node built-ins.
 
-### Run without installing
+Using an AI coding assistant? See the conservative unattended flow in
+[INSTALL.md](INSTALL.md#unattended-setup-for-ai-agents)
+(`scripts\setup.ps1 -Silent -FromRelease`).
+
+### Run without installing (contributors)
 
 ```powershell
-npm ci
 node scripts/build.mjs
 .\apps\notch\target\release\awr-notch.exe
 ```
@@ -165,8 +195,8 @@ uninstall are set up.
   with Windows 11 and most Windows 10 devices). The native notch strip works
   without it.
 - [OpenCode](https://opencode.ai) for live session data.
-- For building from source: **Node.js 24+**, **Rust stable**, and
-  **NSIS 3.x** (`makensis`).
+- For building from source: **Node.js 24+**, **Rust stable**, **MSVC C++
+  build tools** plus the **Windows 10/11 SDK**, and **NSIS 3.x** (`makensis`).
 
 ---
 
@@ -179,7 +209,7 @@ network listener, or update checker.
 |---|---|
 | `%LOCALAPPDATA%\AgentWorkReceipt\journal.sqlite` (+ `-wal`, `-shm`) | Durable receipt journal written by the daemon |
 | `%LOCALAPPDATA%\AgentWorkReceipt\opencode-spool.jsonl` | Redacted spool written by the OpenCode bridge (rotates at 16 MiB) |
-| `%LOCALAPPDATA%\AgentWorkReceipt\notch-prefs.json` | Notch preferences (`mute_peeks`, `tuck_when_idle`, `tucked_manual`), written only when toggled |
+| `%LOCALAPPDATA%\AgentWorkReceipt\notch-prefs.json` | Notch preferences (`mute_peeks`, `tuck_when_idle`, `tucked_manual`), created on first run and updated when preferences are toggled |
 | `%USERPROFILE%\.config\opencode\plugins\awr-bridge.js` | Plugin copy, only if you chose to install it |
 | `<install dir>\webview2-profile\` | Persistent WebView2 profile created the first time the expanded card opens |
 
@@ -253,8 +283,9 @@ tagged releases build via [release.yml](.github/workflows/release.yml).
 
 ## Documentation
 
-- [Install & uninstall guide](INSTALL.md) — prebuilt installer, `setup.cmd`,
-  AI-agent unattended flags, plugin helper, troubleshooting
+- [Install & uninstall guide](INSTALL.md) — prebuilt installer,
+  `setup.ps1 -FromRelease`, contributor source build, AI-agent unattended
+  flags, plugin helper, troubleshooting
 - [Architecture](docs/ARCHITECTURE.md) — components, data flow, storage,
   environment overrides, copy rules
 - [Decision 0006: Notch-only surface](docs/decisions/0006-notch-only-surface.md)
@@ -271,7 +302,8 @@ tagged releases build via [release.yml](.github/workflows/release.yml).
 ## Known limitations
 
 - Windows-only; there is no macOS or Linux notch.
-- Pre-1.0 (`0.1.0`); installer binaries are unsigned by default.
+- Pre-1.0 (`0.1.0`); the app binaries and installer are Authenticode-signed
+  only when release signing is configured, and unsigned otherwise.
 - `--standalone` / `--server` OpenCode sessions do not appear on the shared
   background service's SSE stream; the app does not claim otherwise.
 - Live interactive permission (`permission.asked` / `permission.replied`) and

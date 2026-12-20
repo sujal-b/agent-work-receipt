@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, statSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -53,9 +54,45 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       );
     }
     const makensis = findMakensis();
-    const result = spawnSync(makensis, ["/V2", "installer.nsi"], { cwd: here, stdio: "inherit" });
+    const makensisArgs = ["/V2"];
+    let signStatusFile = null;
+    let makensisEnv = process.env;
+    if (process.env.AWR_SIGN_UNINSTALLER === "1") {
+      const signScript = path.join(repoRoot, "packaging", "signing", "sign-artifact.ps1");
+      if (!existsSync(signScript)) {
+        throw new Error(`missing uninstaller signing script: ${signScript}`);
+      }
+      // NSIS !uninstfinalize logs a non-zero command exit but does not fail the
+      // build, so require the signer to write an explicit "ok" status file.
+      signStatusFile = path.join(
+        tmpdir(),
+        `awr-sign-uninstaller-${process.pid}-${Date.now()}.status`,
+      );
+      rmSync(signStatusFile, { force: true });
+      makensisArgs.push("/DAWR_SIGN_UNINSTALLER=1");
+      makensisEnv = { ...process.env, AWR_SIGN_STATUS_FILE: signStatusFile };
+      console.log("SIGN_UNINSTALLER enabled via NSIS !uninstfinalize hook");
+    }
+    makensisArgs.push("installer.nsi");
+    const result = spawnSync(makensis, makensisArgs, {
+      cwd: here,
+      stdio: "inherit",
+      env: makensisEnv,
+    });
+    let signStatus = null;
+    if (signStatusFile) {
+      signStatus = existsSync(signStatusFile) ? readFileSync(signStatusFile, "utf8").trim() : "";
+      rmSync(signStatusFile, { force: true });
+    }
     if (result.error) throw new Error(`makensis failed to start: ${result.error.message}`);
     if (result.status !== 0) throw new Error(`makensis exited with ${result.status}`);
+    if (signStatusFile && signStatus !== "ok") {
+      rmSync(setupExe, { force: true });
+      throw new Error(
+        `uninstaller signing failed: ${signStatus || "no signing status was written"}`,
+      );
+    }
+    if (signStatusFile) console.log("SIGN_UNINSTALLER ok");
     if (!existsSync(setupExe)) throw new Error(`missing installer output: ${setupExe}`);
     console.log(
       `INSTALLER ${path.relative(repoRoot, setupExe)} bytes=${statSync(setupExe).size} sha256=${sha256File(setupExe)}`,

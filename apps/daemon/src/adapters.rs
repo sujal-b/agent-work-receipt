@@ -6,6 +6,11 @@ use std::sync::Mutex;
 
 const OPENCODE_SESSION_LIMIT: usize = 32;
 const OPENCODE_PART_LIMIT_PER_SESSION: usize = 200;
+// Day-0 backfill is deliberately tiny: only the most recent handful of
+// historical sessions, at most once per daemon lifetime, and only when the
+// journal is genuinely cold (never after clear/delete).
+#[cfg(feature = "sqlite")]
+const COLD_BACKFILL_MAX_SESSIONS: usize = 3;
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct DiscoveredHomes {
@@ -188,6 +193,7 @@ pub(crate) struct MultiTailRegistry {
     pub opencode_cursors: HashMap<String, i64>,
     pub opencode_db_stamps: HashMap<String, (u64, u128, u64, u128)>,
     pub opencode_db_min_ms: i64,
+    pub opencode_cold_backfill_done: bool,
     pub opencode_spool_offset: u64,
     pub opencode_spool_started: HashSet<String>,
     pub git_snapshots: HashMap<String, (i64, String)>,
@@ -451,6 +457,97 @@ fn file_stamp(p: &Path) -> (u64, u128) {
     }
 }
 
+/// Pick the globally most-recent cold-backfill sessions across all discovered
+/// DBs. This is a bounded pre-pass (each query keeps the existing LIMIT) so the
+/// cap of `COLD_BACKFILL_MAX_SESSIONS` applies to the whole ingest pass rather
+/// than once per DB. Rows already projected, in the spool, or covered by a
+/// clear/dismiss cutoff are excluded before ranking.
+#[cfg(feature = "sqlite")]
+fn collect_cold_backfill_sids(
+    journal: &Journal,
+    dbs: &[String],
+    reg: &MultiTailRegistry,
+) -> HashMap<String, i64> {
+    use rusqlite::OpenFlags;
+    let mut candidates: HashMap<String, i64> = HashMap::new();
+    for db_path in dbs {
+        let (dl, dm) = file_stamp(Path::new(db_path));
+        let wal_path = format!("{db_path}-wal");
+        let (wl, wm) = file_stamp(Path::new(&wal_path));
+        if reg.opencode_db_stamps.get(db_path) == Some(&(dl, dm, wl, wm)) {
+            continue;
+        }
+        let conn = match rusqlite::Connection::open_with_flags(
+            db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ) {
+            Ok(c) => c,
+            Err(_) => continue,
+        };
+        let _ = conn.execute_batch(
+            "PRAGMA busy_timeout=1000; PRAGMA query_only=ON; PRAGMA cache_size=-512; PRAGMA mmap_size=0; PRAGMA temp_store=MEMORY;",
+        );
+        for table in ["session_v2", "session"] {
+            let cols = sqlite_table_columns(&conn, table);
+            if !cols.contains("id") || !cols.contains("time_updated") {
+                continue;
+            }
+            let sql = format!(
+                "SELECT id, time_updated FROM {table} ORDER BY time_updated DESC LIMIT {OPENCODE_SESSION_LIMIT}"
+            );
+            let mut stmt = match conn.prepare(&sql) {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
+            let rows =
+                match stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))) {
+                    Ok(rows) => rows,
+                    Err(_) => continue,
+                };
+            for (raw_id, updated_ts) in rows.flatten() {
+                if raw_id.is_empty() {
+                    continue;
+                }
+                let norm_updated = norm_epoch_ms(updated_ts);
+                if norm_updated <= 0 || norm_updated >= reg.opencode_db_min_ms {
+                    continue;
+                }
+                if reg.opencode_spool_started.contains(&raw_id) {
+                    continue;
+                }
+                let cursor_key = if table == "session_v2" {
+                    format!("{db_path}::v2::{raw_id}")
+                } else {
+                    format!("{db_path}::{raw_id}")
+                };
+                if reg.opencode_cursors.get(&cursor_key).copied().unwrap_or(0) >= norm_updated {
+                    continue;
+                }
+                if journal.cached_projection(&raw_id).ok().flatten().is_some() {
+                    continue;
+                }
+                if norm_updated <= journal.dismissed_cutoff_ms(&raw_id) {
+                    continue;
+                }
+                let entry = candidates.entry(raw_id).or_insert(norm_updated);
+                if norm_updated > *entry {
+                    *entry = norm_updated;
+                }
+            }
+        }
+    }
+    let mut ranked: Vec<(i64, String)> = candidates
+        .into_iter()
+        .map(|(session_id, updated_ms)| (updated_ms, session_id))
+        .collect();
+    ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    ranked.truncate(COLD_BACKFILL_MAX_SESSIONS);
+    ranked
+        .into_iter()
+        .map(|(norm, session_id)| (session_id, norm))
+        .collect()
+}
+
 fn ingest_opencode_dbs(
     journal: &Journal,
     dbs: &[String],
@@ -484,6 +581,19 @@ fn ingest_opencode_dbs(
         if reg.opencode_db_min_ms == 0 {
             reg.opencode_db_min_ms = now_ms - 120_000;
         }
+        // Cold backfill is only possible on a genuinely untouched journal. It
+        // runs at most once per daemon lifetime; `opencode_cold_backfill_done`
+        // is only set after at least one DB with a recognizable session schema
+        // was processed, so transient open/query failures retry next poll.
+        let cold_backfill_allowed = !reg.opencode_cold_backfill_done && journal.is_cold_empty();
+        let cold_backfill_ids = if cold_backfill_allowed {
+            collect_cold_backfill_sids(journal, dbs, reg)
+        } else {
+            HashMap::new()
+        };
+        let mut cold_backfilled_sids: HashSet<String> = HashSet::new();
+        let mut opened_db_any = false;
+        let mut schema_processed_any = false;
         let mut sids: HashSet<String> = HashSet::new();
         for db_path in dbs {
             let (dl, dm) = file_stamp(Path::new(db_path));
@@ -512,10 +622,22 @@ fn ingest_opencode_dbs(
             let _ = conn.execute_batch(
                 "PRAGMA busy_timeout=1000; PRAGMA query_only=ON; PRAGMA cache_size=-512; PRAGMA mmap_size=0; PRAGMA temp_store=MEMORY;",
             );
+            opened_db_any = true;
             let sref = sha256_hex(&format!("opencode:{db_path}"));
-            reconcile_opencode_v2_sessions(
-                journal, &conn, &sref, db_path, reg, &mut stats, &mut sids,
+            let v2_processed = reconcile_opencode_v2_sessions(
+                journal,
+                &conn,
+                &sref,
+                db_path,
+                reg,
+                &mut stats,
+                &mut sids,
+                &cold_backfill_ids,
+                &mut cold_backfilled_sids,
             );
+            if v2_processed {
+                schema_processed_any = true;
+            }
 
             let sess_cols = sqlite_table_columns(&conn, "session");
             if !sess_cols.contains("id") || !sess_cols.contains("time_updated") {
@@ -583,6 +705,7 @@ fn ingest_opencode_dbs(
                 ))
             });
             let Ok(iter) = rows else { continue };
+            schema_processed_any = true;
 
             let part_cols = sqlite_table_columns(&conn, "part");
             let has_parts = part_cols.contains("session_id")
@@ -635,12 +758,18 @@ fn ingest_opencode_dbs(
                     false
                 };
                 let cursor_key = format!("{db_path}::{raw_id}");
-                if norm_updated < reg.opencode_db_min_ms {
+                let is_cold_backfill = cold_backfill_ids.get(&raw_id).copied()
+                    == Some(norm_updated)
+                    && !cold_backfilled_sids.contains(&raw_id)
+                    && norm_updated < reg.opencode_db_min_ms
+                    && !reg.opencode_spool_started.contains(&raw_id)
+                    && journal.cached_projection(&raw_id).ok().flatten().is_none();
+                if norm_updated < reg.opencode_db_min_ms && !is_cold_backfill {
                     insert_cursor(&mut reg.opencode_cursors, cursor_key, norm_updated);
                     continue;
                 }
                 if reg.opencode_spool_started.contains(&raw_id) {
-                    sync_opencode_db_meta(&conn, &raw_id, &raw_id);
+                    sync_opencode_db_meta(&conn, &raw_id, &raw_id, false);
                     insert_cursor(&mut reg.opencode_cursors, cursor_key, norm_updated);
                     continue;
                 }
@@ -825,7 +954,7 @@ fn ingest_opencode_dbs(
                     }
                 }
 
-                sync_opencode_db_meta(&conn, &raw_id, &sid);
+                sync_opencode_db_meta(&conn, &raw_id, &sid, is_cold_backfill);
 
                 if !changed_paths.is_empty() {
                     let chg_iso = epoch_to_iso_ms(latest_change_ts.unwrap_or(created_ts));
@@ -860,7 +989,7 @@ fn ingest_opencode_dbs(
                         "session.waiting_reported",
                         json!({"reason": "opencode_permission_row"}),
                     ));
-                } else if archived_ts.is_some() {
+                } else if archived_ts.is_some() || is_cold_backfill {
                     events.push(make_generic_envelope(
                         "opencode",
                         "sqlite",
@@ -897,9 +1026,17 @@ fn ingest_opencode_dbs(
                 stats.events_inserted += outcome.inserted;
                 stats.events_duplicates += outcome.duplicates;
                 insert_cursor(&mut reg.opencode_cursors, cursor_key, norm_updated);
+                if is_cold_backfill {
+                    cold_backfilled_sids.insert(raw_id.clone());
+                }
             }
             prune_hash_map(&mut reg.opencode_db_stamps, 64);
             reg.opencode_db_stamps.insert(db_path.clone(), stamp);
+        }
+        if cold_backfill_allowed && opened_db_any && schema_processed_any {
+            // Mark done only after at least one DB was opened and had a
+            // recognizable session schema, so transient failures retry.
+            reg.opencode_cold_backfill_done = true;
         }
         stats.sessions_seen = sids.len();
         if stats.files_processed > 0 || !dbs.is_empty() {
@@ -922,6 +1059,7 @@ fn norm_epoch_ms(ts: i64) -> i64 {
 }
 
 #[cfg(feature = "sqlite")]
+#[allow(clippy::too_many_arguments)]
 fn reconcile_opencode_v2_sessions(
     journal: &Journal,
     conn: &rusqlite::Connection,
@@ -930,10 +1068,12 @@ fn reconcile_opencode_v2_sessions(
     reg: &mut MultiTailRegistry,
     stats: &mut IngestStats,
     sids: &mut HashSet<String>,
-) {
+    cold_backfill_ids: &HashMap<String, i64>,
+    cold_backfilled_sids: &mut HashSet<String>,
+) -> bool {
     let v2_cols = sqlite_table_columns(conn, "session_v2");
     if !v2_cols.contains("id") || !v2_cols.contains("time_updated") {
-        return;
+        return false;
     }
     let sel_dir = if v2_cols.contains("directory") {
         "COALESCE(directory, '')"
@@ -1005,7 +1145,7 @@ fn reconcile_opencode_v2_sessions(
         "SELECT id, {sel_dir}, {sel_title}, {sel_ver}, {sel_created}, time_updated, {sel_busy}, {sel_idle}, {sel_outcome}, {sel_archived}, {sel_compacting}, {sel_parent}, {sel_model}, ({sel_tin} + {sel_tout}) FROM session_v2 ORDER BY time_updated DESC LIMIT {OPENCODE_SESSION_LIMIT}"
     );
     let Ok(mut stmt) = conn.prepare(&sql) else {
-        return;
+        return false;
     };
     let rows = stmt.query_map([], |r| {
         Ok((
@@ -1025,7 +1165,7 @@ fn reconcile_opencode_v2_sessions(
             r.get::<_, i64>(13)?,
         ))
     });
-    let Ok(iter) = rows else { return };
+    let Ok(iter) = rows else { return false };
 
     for row in iter.flatten() {
         let (
@@ -1054,7 +1194,12 @@ fn reconcile_opencode_v2_sessions(
         let proj_opt = journal.cached_projection(&raw_id).ok().flatten();
         let in_spool = reg.opencode_spool_started.contains(&raw_id);
         let recent = norm_updated >= reg.opencode_db_min_ms;
-        if proj_opt.is_none() && !in_spool && !recent {
+        let is_cold_backfill = !recent
+            && proj_opt.is_none()
+            && !in_spool
+            && cold_backfill_ids.get(&raw_id).copied() == Some(norm_updated)
+            && !cold_backfilled_sids.contains(&raw_id);
+        if proj_opt.is_none() && !in_spool && !recent && !is_cold_backfill {
             insert_cursor(&mut reg.opencode_cursors, cursor_key, norm_updated);
             continue;
         }
@@ -1065,6 +1210,9 @@ fn reconcile_opencode_v2_sessions(
         sids.insert(raw_id.clone());
 
         let is_idle_in_db = archived_ts.is_some() || (norm_idle > 0 && norm_idle >= norm_busy);
+        // A cold-backfilled row is historical: even if the DB still looks
+        // busy, project a terminal state instead of live activity/waiting.
+        let treat_as_idle = is_idle_in_db || is_cold_backfill;
         let outcome_str = idle_outcome
             .as_deref()
             .unwrap_or("succeeded")
@@ -1100,17 +1248,21 @@ fn reconcile_opencode_v2_sessions(
             if total_tokens > 0 {
                 meta.context_tokens = Some(total_tokens);
             }
-            if compacting_ts.is_some() && !is_idle_in_db {
+            if compacting_ts.is_some() && !treat_as_idle {
                 meta.sub_state = Some("compacting".to_string());
-            } else if is_idle_in_db {
+            } else if treat_as_idle {
                 meta.waiting_kind = None;
                 meta.waiting_detail = None;
                 meta.current_action_label = None;
                 meta.current_action_detail = None;
-                meta.sub_state = match outcome_str.as_str() {
-                    "failed" => Some("failed".to_string()),
-                    "interrupted" => Some("interrupted".to_string()),
-                    _ => None,
+                meta.sub_state = if is_cold_backfill && !is_idle_in_db {
+                    None
+                } else {
+                    match outcome_str.as_str() {
+                        "failed" => Some("failed".to_string()),
+                        "interrupted" => Some("interrupted".to_string()),
+                        _ => None,
+                    }
                 };
             } else if is_idle_proj {
                 // Idle -> active transition observed in the DB.
@@ -1121,7 +1273,7 @@ fn reconcile_opencode_v2_sessions(
             prune_opencode_meta(&mut mmap, &raw_id);
         }
 
-        if state_cursor <= prev_cursor && !(is_idle_in_db && is_idle_proj) {
+        if state_cursor <= prev_cursor && !(treat_as_idle && is_idle_proj) {
             continue;
         }
 
@@ -1159,7 +1311,7 @@ fn reconcile_opencode_v2_sessions(
             ));
         }
 
-        if is_idle_in_db {
+        if treat_as_idle {
             let needs_finish = proj_opt
                 .as_ref()
                 .map(|p| {
@@ -1176,10 +1328,17 @@ fn reconcile_opencode_v2_sessions(
                     norm_updated
                 };
                 let fin_iso = epoch_to_iso_ms(fin_ms);
-                let payload = match outcome_str.as_str() {
-                    "failed" => json!({"failed": true, "outcome": "failed"}),
-                    "interrupted" => json!({"outcome": "interrupted"}),
-                    _ => json!({"outcome": "succeeded"}),
+                // Only report failure/interruption when the DB recorded it.
+                // For historical rows with no idle outcome, finish without
+                // inventing a success/failure claim.
+                let payload = if is_cold_backfill && !is_idle_in_db {
+                    json!({})
+                } else {
+                    match outcome_str.as_str() {
+                        "failed" => json!({"failed": true, "outcome": "failed"}),
+                        "interrupted" => json!({"outcome": "interrupted"}),
+                        _ => json!({"outcome": "succeeded"}),
+                    }
                 };
                 events.push(make_generic_envelope(
                     "opencode",
@@ -1223,7 +1382,11 @@ fn reconcile_opencode_v2_sessions(
             stats.events_duplicates += outcome.duplicates;
         }
         insert_cursor(&mut reg.opencode_cursors, cursor_key, state_cursor);
+        if is_cold_backfill {
+            cold_backfilled_sids.insert(raw_id.clone());
+        }
     }
+    true
 }
 
 fn insert_cursor(map: &mut HashMap<String, i64>, key: String, value: i64) {
@@ -3086,7 +3249,12 @@ fn enrich_opencode_meta_from_spool(sid: &str, kind: &str, v: &Value, obs: &str) 
 }
 
 #[cfg(feature = "sqlite")]
-fn sync_opencode_db_meta(conn: &rusqlite::Connection, raw_sid: &str, awr_sid: &str) {
+fn sync_opencode_db_meta(
+    conn: &rusqlite::Connection,
+    raw_sid: &str,
+    awr_sid: &str,
+    historical: bool,
+) {
     let sess_cols = sqlite_table_columns(conn, "session");
     let mut db_parent: Option<String> = None;
     let mut db_model: Option<String> = None;
@@ -3274,7 +3442,7 @@ fn sync_opencode_db_meta(conn: &rusqlite::Connection, raw_sid: &str, awr_sid: &s
                 meta.context_tokens = Some(t);
             }
         }
-        if db_compacting && meta.sub_state.is_none() {
+        if db_compacting && !historical && meta.sub_state.is_none() {
             meta.sub_state = Some("compacting".to_string());
         }
         if db_todos.is_some() {
@@ -3632,5 +3800,337 @@ mod tests {
             None => std::env::remove_var("AWR_OPENCODE_SPOOL"),
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "sqlite")]
+    fn cold_test_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("awr-cold-{tag}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[cfg(feature = "sqlite")]
+    fn cold_test_event(session_id: &str, event_id: &str) -> EventEnvelope {
+        let payload = json!({});
+        EventEnvelope {
+            event_id: event_id.to_string(),
+            session_id: session_id.to_string(),
+            observed_at: now_iso(),
+            provenance: "P".to_string(),
+            event_type: "session.started".to_string(),
+            payload: payload.clone(),
+            payload_hash: payload_hash(&payload),
+            redaction_state: "no-sensitive-fields".to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[cfg(feature = "sqlite")]
+    fn seed_cold_opencode_db(path: &Path, schema: &str, rows: &[(String, i64)]) {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        if schema == "v2" {
+            conn.execute_batch(
+                "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT, title TEXT, version TEXT, time_created INTEGER, time_updated INTEGER, time_busy INTEGER, time_idle INTEGER, idle_outcome TEXT, time_archived INTEGER, time_compacting INTEGER, parent_id TEXT, model TEXT, tokens_input INTEGER, tokens_output INTEGER);",
+            )
+            .unwrap();
+            for (idx, (session_id, updated_ms)) in rows.iter().enumerate() {
+                // Half the rows still look busy/compacting in the DB; historical
+                // projection must not turn those into live states.
+                let busy = if idx % 2 == 0 {
+                    Some(*updated_ms - 500)
+                } else {
+                    None
+                };
+                let idle = if idx % 2 == 0 {
+                    None
+                } else {
+                    Some(*updated_ms)
+                };
+                let compacting = if idx % 2 == 0 {
+                    Some(*updated_ms - 250)
+                } else {
+                    None
+                };
+                conn.execute(
+                    "INSERT INTO session_v2 (id, directory, title, version, time_created, time_updated, time_busy, time_idle, idle_outcome, time_archived, time_compacting, parent_id, model, tokens_input, tokens_output) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, NULL, ?9, NULL, ?10, 11, 7)",
+                    rusqlite::params![
+                        session_id,
+                        format!("C:\\tmp\\{session_id}"),
+                        format!("Cold {session_id}"),
+                        "1.2.3",
+                        updated_ms - 60_000,
+                        updated_ms,
+                        busy,
+                        idle,
+                        compacting,
+                        "test/model"
+                    ],
+                )
+                .unwrap();
+            }
+        } else {
+            conn.execute_batch(
+                "CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, title TEXT, version TEXT, time_created INTEGER, time_updated INTEGER, time_archived INTEGER, summary_diffs TEXT);",
+            )
+            .unwrap();
+            for (session_id, updated_ms) in rows {
+                conn.execute(
+                    "INSERT INTO session (id, directory, title, version, time_created, time_updated, time_archived, summary_diffs) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, NULL)",
+                    rusqlite::params![
+                        session_id,
+                        format!("C:\\tmp\\{session_id}"),
+                        format!("Cold {session_id}"),
+                        "1.2.3",
+                        updated_ms - 60_000,
+                        updated_ms
+                    ],
+                )
+                .unwrap();
+            }
+        }
+    }
+
+    #[cfg(feature = "sqlite")]
+    fn cold_rows(prefix: &str, now_ms: i64) -> Vec<(String, i64)> {
+        (1..=5)
+            .map(|idx| {
+                (
+                    format!("{prefix}_{idx}"),
+                    now_ms - (4 + idx as i64) * 60_000,
+                )
+            })
+            .collect()
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn cold_empty_journal_backfills_three_most_recent_historical_sessions() {
+        for schema in ["v2", "legacy"] {
+            let dir = cold_test_dir(&format!("backfill-{schema}"));
+            let db_path = dir.join("opencode.db");
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            let rows = cold_rows(&format!("ses_cold_{schema}"), now_ms);
+            seed_cold_opencode_db(&db_path, schema, &rows);
+            let journal = Journal::open(&dir.join("journal.jsonl").to_string_lossy()).unwrap();
+            assert!(journal.is_cold_empty(), "{schema}: journal must start cold");
+
+            let db_paths = vec![db_path.to_string_lossy().into_owned()];
+            let mut reg = MultiTailRegistry::default();
+            let stats = ingest_opencode_dbs(&journal, &db_paths, &mut reg);
+            assert!(
+                reg.opencode_cold_backfill_done,
+                "{schema}: successful pass must mark cold backfill done"
+            );
+            assert_eq!(stats.sessions_seen, 3, "{schema}: exactly three sessions");
+
+            let events = journal.all_events().unwrap();
+            let expected: HashSet<String> = (1..=3)
+                .map(|idx| format!("ses_cold_{schema}_{idx}"))
+                .collect();
+            let backfilled: HashSet<String> = events
+                .iter()
+                .map(|e| e.session_id.clone())
+                .filter(|sid| sid.starts_with(&format!("ses_cold_{schema}_")))
+                .collect();
+            assert_eq!(
+                backfilled, expected,
+                "{schema}: only the three most-recent rows backfill"
+            );
+
+            for sid in &expected {
+                let session_events: Vec<&EventEnvelope> =
+                    events.iter().filter(|e| &e.session_id == sid).collect();
+                assert!(session_events
+                    .iter()
+                    .any(|e| e.event_type == "session.started"));
+                assert!(session_events
+                    .iter()
+                    .any(|e| e.event_type == "session.finished_reported"));
+                assert!(
+                    !session_events
+                        .iter()
+                        .any(|e| e.event_type == "session.activity_observed"),
+                    "{schema}: {sid} must not project live activity"
+                );
+                assert!(
+                    !session_events
+                        .iter()
+                        .any(|e| e.event_type == "session.waiting_reported"),
+                    "{schema}: {sid} must not project a stale permission wait"
+                );
+                let proj = journal.cached_projection(sid).unwrap().unwrap();
+                assert_eq!(
+                    proj.lifecycle, "finished_reported",
+                    "{schema}: {sid} lifecycle"
+                );
+                assert!(proj.waiting_kind.is_none(), "{schema}: {sid} waiting");
+                assert!(proj.failure_summary.is_none(), "{schema}: {sid} failure");
+                assert!(proj.sub_state.is_none(), "{schema}: {sid} sub-state");
+                assert!(proj.checks.is_empty(), "{schema}: {sid} checks");
+                assert!(
+                    proj.unknowns
+                        .iter()
+                        .any(|u| u.contains("No check observed")),
+                    "{schema}: {sid} must keep the no-check honest copy"
+                );
+            }
+            {
+                let meta = crate::opencode_meta_map().lock().unwrap();
+                for sid in &expected {
+                    if let Some(m) = meta.get(sid) {
+                        assert!(m.sub_state.is_none(), "{schema}: {sid} meta sub-state");
+                        assert!(m.waiting_kind.is_none(), "{schema}: {sid} meta waiting");
+                    }
+                }
+            }
+
+            // Force a re-scan of the same DB: the once-per-daemon flag must
+            // keep the backfill from growing.
+            let before_len = events.len();
+            reg.opencode_db_stamps.clear();
+            let _ = ingest_opencode_dbs(&journal, &db_paths, &mut reg);
+            let after = journal.all_events().unwrap();
+            assert_eq!(
+                after.len(),
+                before_len,
+                "{schema}: second ingest must not add events"
+            );
+            let after_backfilled: HashSet<String> = after
+                .iter()
+                .map(|e| e.session_id.clone())
+                .filter(|sid| sid.starts_with(&format!("ses_cold_{schema}_")))
+                .collect();
+            assert_eq!(
+                after_backfilled, expected,
+                "{schema}: second ingest must not backfill more sessions"
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn cold_backfill_never_resurrects_cleared_or_non_empty_history() {
+        for mode in ["non_empty", "cleared"] {
+            let dir = cold_test_dir(&format!("no-resurrect-{mode}"));
+            let db_path = dir.join("opencode.db");
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            let rows = cold_rows(&format!("ses_cold_{mode}"), now_ms);
+            seed_cold_opencode_db(&db_path, "v2", &rows);
+            let journal = Journal::open(&dir.join("journal.jsonl").to_string_lossy()).unwrap();
+            let dummy = cold_test_event("ses_existing", &format!("cold-{mode}-dummy"));
+            assert_eq!(journal.append_envelopes(&[dummy]).inserted, 1);
+            if mode == "cleared" {
+                journal.delete_all_local_history().unwrap();
+            }
+            assert!(
+                !journal.is_cold_empty(),
+                "{mode}: journal must not be considered cold"
+            );
+
+            let mut reg = MultiTailRegistry::default();
+            let _ = ingest_opencode_dbs(
+                &journal,
+                &[db_path.to_string_lossy().into_owned()],
+                &mut reg,
+            );
+            assert!(
+                !reg.opencode_cold_backfill_done,
+                "{mode}: no cold backfill pass should run"
+            );
+            let resurrected = journal
+                .all_events()
+                .unwrap()
+                .iter()
+                .filter(|e| e.session_id.starts_with(&format!("ses_cold_{mode}_")))
+                .count();
+            assert_eq!(resurrected, 0, "{mode}: history must not be resurrected");
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn cold_backfill_respects_per_session_dismiss_cutoff() {
+        for (journal_file, tag) in [("journal.jsonl", "jsonl"), ("journal.sqlite", "sqlite")] {
+            let dir = cold_test_dir(&format!("dismiss-cutoff-{tag}"));
+            let db_path = dir.join("opencode.db");
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            let rows = cold_rows("ses_cold_dismiss", now_ms);
+            seed_cold_opencode_db(&db_path, "v2", &rows);
+            let journal_path = dir.join(journal_file);
+            let journal_path_str = journal_path.to_string_lossy().into_owned();
+            let dismissed = "ses_cold_dismiss_1";
+            {
+                let journal = Journal::open(&journal_path_str).unwrap();
+                assert!(journal.is_cold_empty(), "{tag}: journal starts cold");
+                assert_eq!(
+                    journal
+                        .append_envelopes(&[cold_test_event(
+                            dismissed,
+                            &format!("dismiss-me-{tag}")
+                        )])
+                        .inserted,
+                    1
+                );
+                journal.delete_session(dismissed).unwrap();
+                assert!(journal.all_events().unwrap().is_empty());
+                assert!(journal.dismissed_cutoff_ms(dismissed) > 0);
+                assert!(
+                    !journal.is_cold_empty(),
+                    "{tag}: a dismissed journal is not cold even with zero events"
+                );
+            }
+
+            // Simulated daemon restart: reopen the journal from disk with a
+            // fresh registry (so opencode_cold_backfill_done is reset).
+            let reopened = Journal::open(&journal_path_str).unwrap();
+            assert!(reopened.all_events().unwrap().is_empty());
+            assert!(
+                !reopened.is_cold_empty(),
+                "{tag}: dismissal must persist across reopen and block backfill"
+            );
+            assert!(reopened.dismissed_cutoff_ms(dismissed) > 0);
+
+            let mut reg = MultiTailRegistry::default();
+            let _ = ingest_opencode_dbs(
+                &reopened,
+                &[db_path.to_string_lossy().into_owned()],
+                &mut reg,
+            );
+            assert!(
+                !reg.opencode_cold_backfill_done,
+                "{tag}: no cold backfill pass should run on a dismissed journal"
+            );
+            let backfilled: HashSet<String> = reopened
+                .all_events()
+                .unwrap()
+                .iter()
+                .map(|e| e.session_id.clone())
+                .filter(|sid| sid.starts_with("ses_cold_dismiss_"))
+                .collect();
+            assert!(
+                backfilled.is_empty(),
+                "{tag}: dismissed history must not resurrect any sessions: {backfilled:?}"
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

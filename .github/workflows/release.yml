@@ -85,8 +85,62 @@ jobs:
       - name: Build release binaries
         run: node scripts/build.mjs
 
+      - name: Prepare optional Authenticode signing
+        id: signing
+        shell: pwsh
+        env:
+          WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_CERT_PFX_BASE64)) {
+            "enabled=false" >> $env:GITHUB_OUTPUT
+            Write-Host "::notice::WINDOWS_CERT_PFX_BASE64 is not configured; release artifacts will be unsigned."
+            exit 0
+          }
+          $pfx = Join-Path $env:RUNNER_TEMP "awr-signing.pfx"
+          if (Test-Path -LiteralPath $pfx) { Remove-Item -LiteralPath $pfx -Force }
+          [System.IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERT_PFX_BASE64))
+          if (-not (Test-Path -LiteralPath $pfx) -or (Get-Item -LiteralPath $pfx).Length -eq 0) {
+            throw "Failed to decode WINDOWS_CERT_PFX_BASE64 into a non-empty PFX."
+          }
+          "enabled=true" >> $env:GITHUB_OUTPUT
+          Write-Host "Authenticode signing enabled for this release."
+
+      - name: Sign release binaries
+        if: steps.signing.outputs.enabled == 'true'
+        shell: pwsh
+        env:
+          AWR_SIGN_PFX_PATH: ${{ runner.temp }}\awr-signing.pfx
+          AWR_SIGN_PFX_PASSWORD: ${{ secrets.WINDOWS_CERT_PFX_PASSWORD }}
+          AWR_SIGN_TIMESTAMP_URL: ${{ vars.AWR_SIGN_TIMESTAMP_URL }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          foreach ($file in @(
+              "apps\notch\target\release\awr-notch.exe",
+              "apps\daemon\target\release\awr-daemon.exe"
+            )) {
+            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File packaging\signing\sign-artifact.ps1 -Path $file
+            if ($LASTEXITCODE -ne 0) { throw "Signing failed for $file (exit $LASTEXITCODE)." }
+          }
+
       - name: Build installer
+        env:
+          AWR_SIGN_UNINSTALLER: ${{ steps.signing.outputs.enabled == 'true' && '1' || '0' }}
+          AWR_SIGN_PFX_PATH: ${{ runner.temp }}\awr-signing.pfx
+          AWR_SIGN_PFX_PASSWORD: ${{ secrets.WINDOWS_CERT_PFX_PASSWORD }}
+          AWR_SIGN_TIMESTAMP_URL: ${{ vars.AWR_SIGN_TIMESTAMP_URL }}
         run: node installer/build.mjs --skip-build
+
+      - name: Sign installer
+        if: steps.signing.outputs.enabled == 'true'
+        shell: pwsh
+        env:
+          AWR_SIGN_PFX_PATH: ${{ runner.temp }}\awr-signing.pfx
+          AWR_SIGN_PFX_PASSWORD: ${{ secrets.WINDOWS_CERT_PFX_PASSWORD }}
+          AWR_SIGN_TIMESTAMP_URL: ${{ vars.AWR_SIGN_TIMESTAMP_URL }}
+        run: |
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File packaging\signing\sign-artifact.ps1 `
+            -Path installer\AgentWorkReceipt-Setup.exe
+          if ($LASTEXITCODE -ne 0) { throw "Signing failed for AgentWorkReceipt-Setup.exe (exit $LASTEXITCODE)." }
 
       - name: Smoke test installer
         run: node installer/smoke-installer.mjs
@@ -112,18 +166,22 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG_INPUT: ${{ inputs.tag }}
+          SIGNED: ${{ steps.signing.outputs.enabled }}
+          REPOSITORY: ${{ github.repository }}
         run: |
           $tag = if ($env:TAG_INPUT) { $env:TAG_INPUT } else { $env:GITHUB_REF_NAME }
+          $downloadUrl = "https://github.com/$env:REPOSITORY/releases/download/$tag/AgentWorkReceipt-Setup.exe"
+          $signingNote = if ($env:SIGNED -eq "true") {
+            "This build is Authenticode-signed and timestamped."
+          } else {
+            "This build is not Authenticode-signed. Windows SmartScreen may show a warning; if it does, choose More info -> Run anyway after checking SHA256SUMS.txt. SHA-256 checksums are attached to this release."
+          }
           $notes = @"
-          Windows 10/11 x64 per-user release of **Agent Work Receipt — OpenCode Notch**.
+          [**Download and run AgentWorkReceipt-Setup.exe**]($downloadUrl)
 
-          ### Quick install
-          1. Download ``AgentWorkReceipt-Setup.exe`` and verify its checksum against ``SHA256SUMS.txt``:
-             ``````powershell
-             Get-FileHash .\AgentWorkReceipt-Setup.exe -Algorithm SHA256
-             ``````
-          2. Run ``AgentWorkReceipt-Setup.exe`` (no administrator rights required). Windows SmartScreen may warn on unsigned open-source binaries — choose **More info -> Run anyway** after verifying the SHA-256 hash.
-          3. Tick **OpenCode bridge plugin** during setup (or run **Install OpenCode Plugin** from the Start Menu afterwards) and restart OpenCode.
+          Windows 10/11 x64 per-user install. No administrator rights. Two screens: choose components, then install. Desktop and Start with Windows are pre-selected, the notch starts when installation finishes, and the OpenCode bridge plugin is opt-in (pre-ticked only when an OpenCode config or data folder is detected).
+
+          $signingNote
 
           Everything runs locally on your PC: no telemetry, cloud service, or network listener.
           "@
@@ -135,3 +193,10 @@ jobs:
             --title "Agent Work Receipt $tag" `
             --notes-file $notesFile `
             --verify-tag
+
+      - name: Remove temporary signing certificate
+        if: always()
+        shell: pwsh
+        run: |
+          $pfx = Join-Path $env:RUNNER_TEMP "awr-signing.pfx"
+          if (Test-Path -LiteralPath $pfx) { Remove-Item -LiteralPath $pfx -Force }

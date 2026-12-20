@@ -1728,19 +1728,27 @@ ul{list-style:none;margin:0;padding:0;}
         var pOk = ps === "connected";
         var pTxt = pOk ? "OpenCode bridge plugin connected" : (ps === "outdated" ? "OpenCode bridge plugin update available" : "OpenCode bridge plugin not installed");
         var sOk = !!ssEmpty.spool_found;
-        var sTxt = sOk ? "Local spool ready" : (pOk ? "Waiting for your next OpenCode session (restart OpenCode if just installed)" : "Local spool created on first OpenCode session");
+        var sTxt = sOk ? "Local spool ready" : (pOk ? "Bridge connected. Start a new OpenCode session (or restart OpenCode if already running) to stream live checks." : "Local spool created on first OpenCode session");
+        var ocMissing = ssEmpty.opencode_found === false;
+        var canInstallHere = !pOk && ssEmpty.can_manage && ssEmpty.has_plugin_helper;
+        var diagHint = "";
+        if (ocMissing && !pOk) {
+          diagHint = canInstallHere
+            ? '<p style="margin-top:8px">OpenCode config not found yet. Open or install OpenCode once, or install the bridge now and start OpenCode when ready.</p>'
+            : '<p style="margin-top:8px">OpenCode config not found yet. Open or install OpenCode once, then install the bridge via <b>Start Menu → Install OpenCode Plugin</b> (or <code>install-opencode-plugin.cmd</code>).</p>';
+        } else if (!pOk && (!ssEmpty.can_manage || !ssEmpty.has_plugin_helper)) {
+          diagHint = '<p style="margin-top:8px">Install via <b>Start Menu → Install OpenCode Plugin</b> (or <code>install-opencode-plugin.cmd</code>), then restart OpenCode.</p>';
+        }
         out.push('<div class="diag-list">' +
           '<div class="diag-row"><span class="diag-left"><span class="diag-dot" data-s="' + (pOk ? "ok" : "warn") + '"></span><span>' + esc(pTxt) + '</span></span>' +
-          (!pOk && ssEmpty.can_manage && ssEmpty.has_plugin_helper
+          (canInstallHere
             ? '<button type="button" class="prefs-pill" data-shell-cmd="install_plugin">' + (ps === "outdated" ? "Update" : "Install") + '</button>'
             : '') +
           '</div>' +
           '<div class="diag-row"><span class="diag-left"><span class="diag-dot" data-s="' + (sOk ? "ok" : "warn") + '"></span><span>' + esc(sTxt) + '</span></span></div>' +
           '</div>' +
           (ssEmpty.last_error ? '<p style="margin-top:8px;color:var(--c-fail)">' + esc(ssEmpty.last_error) + '</p>' : '') +
-          (!pOk && (!ssEmpty.can_manage || !ssEmpty.has_plugin_helper)
-            ? '<p style="margin-top:8px">Install via <b>Start Menu → Install OpenCode Plugin</b> (or <code>install-opencode-plugin.cmd</code>), then restart OpenCode.</p>'
-            : ''));
+          diagHint);
       } else {
         out.push('<p>First time here? Open Agent Work Receipt in the Start Menu and run Install OpenCode Plugin, then restart OpenCode.</p>');
       }

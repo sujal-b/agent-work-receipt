@@ -1,0 +1,26 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.10.0.schema.json
+PackageIdentifier: SujalB.AgentWorkReceipt
+PackageVersion: 0.1.0
+InstallerType: nullsoft
+Scope: user
+InstallModes:
+  - interactive
+  - silent
+  - silentWithProgress
+UpgradeBehavior: install
+Installers:
+  - Architecture: x64
+    # PLACEHOLDER: replace with the SHA-256 of the published AgentWorkReceipt-Setup.exe
+    # from the v0.1.0 release's SHA256SUMS.txt before submitting to winget-pkgs.
+    InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
+    InstallerUrl: https://github.com/sujal-b/agent-work-receipt/releases/download/v0.1.0/AgentWorkReceipt-Setup.exe
+    InstallerSwitches:
+      Silent: /S
+      SilentWithProgress: /S
+      Custom: /AWR_DESKTOP /AWR_STARTUP
+    AppsAndFeaturesEntries:
+      - DisplayName: Agent Work Receipt
+        Publisher: Agent Work Receipt
+        DisplayVersion: 0.1.0
+ManifestType: installer
+ManifestVersion: 1.10.0

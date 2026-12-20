@@ -1,4 +1,4 @@
-# Agent Work Receipt - one-command source setup, check, and uninstall.
+# Agent Work Receipt - one-command prebuilt or source setup, check, and uninstall.
 # ASCII-only on purpose: Windows PowerShell 5.1 reads BOM-less UTF-8 as ANSI.
 [CmdletBinding()]
 param(
@@ -13,6 +13,8 @@ param(
     [switch]$Launch,
     [switch]$Silent,
     [switch]$SkipBuild,
+    [switch]$FromRelease,
+    [string]$ReleaseRepo = "sujal-b/agent-work-receipt",
     [switch]$Force,
     [switch]$Help,
     [string]$InstallDir = ""
@@ -21,27 +23,43 @@ param(
 $ErrorActionPreference = "Stop"
 $AppName = "Agent Work Receipt"
 $Version = "0.1.0"
-$TotalSteps = 7
 $Root = Split-Path -Parent $PSScriptRoot
 # Prompts only appear on a real console. Piped/redirected sessions (AI agents,
 # CI) fall back to safe unattended defaults instead of hanging on Read-Host.
 $Interactive = (-not $Silent) -and (-not [Console]::IsInputRedirected)
+if ($FromRelease -or $SkipBuild) {
+    $TotalSteps = 4
+    $PluginStep = 3
+    $FinishStep = 4
+} else {
+    $TotalSteps = 6
+    $PluginStep = 5
+    $FinishStep = 6
+}
 
 if ($Help) {
     Write-Host ""
     Write-Host "  Agent Work Receipt $Version - local setup" -ForegroundColor Cyan
-    Write-Host "  Builds from source and installs per-user to %LOCALAPPDATA%\AgentWorkReceipt." -ForegroundColor DarkGray
+    Write-Host "  Installs per-user to %LOCALAPPDATA%\AgentWorkReceipt." -ForegroundColor DarkGray
     Write-Host ""
     Write-Host "  Usage:"
-    Write-Host "    .\setup.cmd                                 Build, install, launch (asks about the plugin)"
-    Write-Host "    .\setup.cmd -Silent -Plugin -Startup -Launch Unattended install with plugin, startup, launch"
+    Write-Host "    .\setup.cmd -FromRelease                    Download, verify, install, launch"
+    Write-Host "    .\setup.cmd                                 Build from source, install, launch"
+    Write-Host "    .\setup.cmd -Silent -FromRelease            Unattended prebuilt install"
+    Write-Host "    .\setup.cmd -Silent -FromRelease -Plugin -Startup -Launch"
+    Write-Host "                                                Prebuilt install with plugin, startup, launch"
     Write-Host "    .\setup.cmd -NoPlugin -NoLaunch -NoStartup  Install without plugin, startup, or launching"
     Write-Host "    .\setup.cmd -Check                           Verify the install and print status"
     Write-Host "    .\setup.cmd -Uninstall                       Remove the app"
     Write-Host "    .\setup.cmd -NoShortcut                      Skip the Desktop shortcut"
     Write-Host "    .\setup.cmd -InstallDir <path>               Install somewhere other than the default"
-    Write-Host "    .\setup.cmd -SkipBuild                       Reuse existing build outputs"
+    Write-Host "    .\setup.cmd -FromRelease -ReleaseRepo <o/r>  Use another repository's latest release"
+    Write-Host "    .\setup.cmd -SkipBuild                       Reuse a locally built installer"
     Write-Host "    .\setup.cmd -Force                           Do not ask before repairing/overwriting"
+    Write-Host ""
+    Write-Host "  Prebuilt installs (-FromRelease) need no Node.js, Rust, MSVC, or NSIS."
+    Write-Host "  Source builds need Node.js 24+, Rust stable, MSVC C++ build tools,"
+    Write-Host "  the Windows 10/11 SDK, and NSIS 3.x."
     Write-Host ""
     Write-Host "  The OpenCode bridge plugin is copied only with explicit opt-in in"
     Write-Host "  unattended mode (-Plugin / -Silent). Interactive mode asks first."
@@ -55,6 +73,16 @@ if ($Plugin -and $NoPlugin) {
 }
 if ($Startup -and $NoStartup) {
     Write-Host "Cannot use -Startup and -NoStartup together." -ForegroundColor Red
+    exit 1
+}
+if ($FromRelease -and $SkipBuild -and -not $Check -and -not $Uninstall) {
+    Write-Host "Cannot use -FromRelease and -SkipBuild together." -ForegroundColor Red
+    Write-Host "  -FromRelease downloads the latest release; -SkipBuild reuses a local build." -ForegroundColor DarkGray
+    exit 1
+}
+if ($FromRelease -and $ReleaseRepo -notmatch "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$") {
+    Write-Host "SETUP_FAILED -ReleaseRepo must look like owner/repo (got '$ReleaseRepo')." -ForegroundColor Red
+    Write-Host "SETUP_RESULT=failed" -ForegroundColor Red
     exit 1
 }
 if ($env:OS -ne "Windows_NT") {
@@ -168,6 +196,105 @@ function Invoke-Helper([string]$Action, [switch]$Quiet) {
     # function's return value (callers assign the exit code).
     & powershell.exe @helperArgs | Out-Host
     return $LASTEXITCODE
+}
+function Get-Sha256Hex([string]$Path) {
+    # Use .NET directly so this works in Windows PowerShell 5.1 even when
+    # Get-FileHash is unavailable because PSModulePath was stripped.
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    $stream = $null
+    try {
+        $stream = [System.IO.File]::OpenRead($Path)
+        $bytes = $sha.ComputeHash($stream)
+    } finally {
+        if ($stream) { $stream.Dispose() }
+        $sha.Dispose()
+    }
+    return ([System.BitConverter]::ToString($bytes) -replace "-", "").ToLowerInvariant()
+}
+function Get-ExpectedSha256([string]$SumsPath, [string]$AssetName) {
+    foreach ($line in (Get-Content -LiteralPath $SumsPath -ErrorAction Stop)) {
+        if ($line -match '^\s*([0-9A-Fa-f]{64})\s+\*?(.+?)\s*$') {
+            $hash = $Matches[1].ToLowerInvariant()
+            $name = $Matches[2].Trim()
+            if ($name -eq $AssetName) { return $hash }
+        }
+    }
+    return ""
+}
+function Find-VsWhere {
+    $candidates = @()
+    $pf86 = ${env:ProgramFiles(x86)}
+    if ($pf86) { $candidates += (Join-Path $pf86 "Microsoft Visual Studio\Installer\vswhere.exe") }
+    if ($env:ProgramFiles) { $candidates += (Join-Path $env:ProgramFiles "Microsoft Visual Studio\Installer\vswhere.exe") }
+    foreach ($candidate in $candidates) {
+        if (Test-Path -LiteralPath $candidate) { return $candidate }
+    }
+    $cmd = Get-Command vswhere -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    return ""
+}
+function Test-MsvcToolchain {
+    $vcTools = $false
+    if (Get-Command cl.exe -ErrorAction SilentlyContinue) { $vcTools = $true }
+    if (-not $vcTools -and (Get-Command link.exe -ErrorAction SilentlyContinue)) { $vcTools = $true }
+    if (-not $vcTools) {
+        $vswhere = Find-VsWhere
+        if ($vswhere) {
+            try {
+                $vsPath = (& $vswhere -latest -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2>$null | Out-String).Trim()
+                if ($vsPath -and (Test-Path -LiteralPath $vsPath)) { $vcTools = $true }
+            } catch {}
+        }
+    }
+    $sdk = $false
+    $roots = @()
+    if ($env:WindowsSdkDir) { $roots += $env:WindowsSdkDir }
+    try {
+        $kits = [string](Get-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows Kits\Installed Roots" -Name "KitsRoot10" -ErrorAction Stop).KitsRoot10
+        if ($kits) { $roots += $kits }
+    } catch {}
+    $pf86 = ${env:ProgramFiles(x86)}
+    if ($pf86) { $roots += (Join-Path $pf86 "Windows Kits\10") }
+    foreach ($root in $roots) {
+        if (-not $root) { continue }
+        if ((Test-Path -LiteralPath (Join-Path $root "Include")) -and (Test-Path -LiteralPath (Join-Path $root "Lib"))) {
+            $sdk = $true
+            break
+        }
+    }
+    return @{ VcTools = $vcTools; WindowsSdk = $sdk }
+}
+function Confirm-Reinstall {
+    if (-not ($Interactive -and -not $Force)) { return }
+    $existing = Join-Path $InstallDir "awr-notch.exe"
+    if (-not (Test-Path -LiteralPath $existing)) { return }
+    Write-Host ""
+    $answer = Read-Host "Agent Work Receipt is already installed at $InstallDir. Reinstall/repair? [Y/n]"
+    if ($answer -match "^[nN]") {
+        Write-Host "SETUP_RESULT=cancelled"
+        exit 0
+    }
+}
+function Invoke-AppInstaller([string]$Path, [string]$Hint, [bool]$EnableStartup) {
+    $installerArgs = @()
+    if (-not $NoShortcut) { $installerArgs += "/AWR_DESKTOP" }
+    if ($EnableStartup) { $installerArgs += "/AWR_STARTUP" }
+    # NSIS does not honour section names via /COMPONENTS; the installer reads
+    # these explicit switches in .onInit. /D must stay last.
+    $argLine = "/S"
+    if ($installerArgs.Count -gt 0) { $argLine += " " + ($installerArgs -join " ") }
+    $argLine += " /D=$InstallDir"
+    $p = Start-Process -FilePath $Path -ArgumentList $argLine -Wait -PassThru
+    if ($p.ExitCode -ne 0) {
+        Stop-Setup "Installer exited with code $($p.ExitCode)." $Hint
+    }
+}
+function Test-InstalledFiles([string]$Hint) {
+    foreach ($rel in @("awr-notch.exe", "awr-daemon.exe", "WebView2Loader.dll")) {
+        if (-not (Test-Path -LiteralPath (Join-Path $InstallDir $rel))) {
+            Stop-Setup "Installed file is missing: $rel" $Hint
+        }
+    }
 }
 
 Write-Banner
@@ -293,110 +420,138 @@ if ($Check) {
 # --- Install path -----------------------------------------------------------
 
 $installerExe = Join-Path $Root "installer\AgentWorkReceipt-Setup.exe"
-
-Write-Step 1 "Checking prerequisites"
-if ($SkipBuild) {
-    if (-not (Test-Path -LiteralPath $installerExe)) {
-        Stop-Setup "-SkipBuild was set but $installerExe does not exist." "Run .\setup.cmd without -SkipBuild."
-    }
-    Write-Ok "existing installer found"
-    Write-Note "toolchain checks skipped (-SkipBuild)"
-} else {
-    $nodeMajor = Get-NodeMajor
-    $cargoCmd = Get-Command cargo -ErrorAction SilentlyContinue
-    $rustcCmd = Get-Command rustc -ErrorAction SilentlyContinue
-    $makensisPath = Find-Makensis
-    $missingPrereqs = @()
-    if ($nodeMajor -lt 24) { $missingPrereqs += "Node.js 24+" }
-    if (-not $cargoCmd) { $missingPrereqs += "Rust (cargo)" }
-    if (-not $rustcCmd) { $missingPrereqs += "Rust (rustc)" }
-    if (-not $makensisPath) { $missingPrereqs += "NSIS 3.x (makensis)" }
-
-    if ($missingPrereqs.Count -gt 0) {
-        if ($Silent) {
-            Stop-Setup "Missing prerequisites: $($missingPrereqs -join ', ')" "Install them and rerun setup."
-        }
-        Write-Warn "Missing: $($missingPrereqs -join ', ')"
-        Write-Host ""
-        Write-Host "Install the missing tools (winget, in a new terminal afterwards):" -ForegroundColor Yellow
-        if ($nodeMajor -lt 24) { Write-Host "  winget install OpenJS.NodeJS.LTS" }
-        if (-not $cargoCmd -or -not $rustcCmd) { Write-Host "  winget install Rustlang.Rustup" }
-        if (-not $makensisPath) { Write-Host "  winget install NSIS.NSIS" }
-        Write-Host ""
-        Write-Host "Then run .\setup.cmd again. Or, once a release is published, use the prebuilt installer instead (no toolchain needed)." -ForegroundColor DarkGray
-        Write-Host ""
-        Write-Host "SETUP_RESULT=missing-prerequisites" -ForegroundColor Red
-        exit 1
-    }
-    Write-Ok "Node.js v$nodeMajor"
-    Write-Ok "Rust toolchain"
-    Write-Ok "NSIS at $makensisPath"
-}
-$wv = Test-WebView2
-if ($wv) { Write-Ok "WebView2 Runtime $wv" } else { Write-Warn "WebView2 Runtime not detected; the native notch still works, the expanded card needs it." }
-$oc = Test-OpenCode
-if ($oc.Config -or $oc.Command) { Write-Ok "OpenCode detected" } else { Write-Info "OpenCode not detected; you can still install the plugin now or later." }
-
-if ($SkipBuild) {
-    Write-Step 2 "Using existing installer"
-    Write-Note "skipped npm ci, Rust build, and installer build (-SkipBuild)"
-    Write-Step 3 "Skipped build"
-    Write-Step 4 "Skipped installer build"
-} else {
-    Write-Step 2 "Installing JavaScript tooling"
-    $nodeModules = Join-Path $Root "node_modules"
-    if ((Test-Path -LiteralPath $nodeModules) -and -not $Force) {
-        Write-Note "node_modules already present; pass -Force to refresh with npm ci"
-    } else {
-        Push-Location $Root
-        try { & npm ci --no-audit --no-fund } finally { Pop-Location }
-        if ($LASTEXITCODE -ne 0) { Stop-Setup "npm ci failed." "Check your network connection and Node.js 24 installation, then rerun." }
-    }
-    Write-Ok "dependencies ready"
-
-    Write-Step 3 "Building release binaries"
-    & node (Join-Path $Root "scripts\build.mjs")
-    if ($LASTEXITCODE -ne 0) { Stop-Setup "Release build failed." "Run node scripts\build.mjs to see the full output." }
-    Write-Ok "awr-notch.exe and awr-daemon.exe built"
-
-    Write-Step 4 "Building the installer"
-    & node (Join-Path $Root "installer\build.mjs") "--skip-build"
-    if ($LASTEXITCODE -ne 0) { Stop-Setup "Installer build failed." "Check makensis is working: `"$makensisPath`"" }
-    Write-Ok "installer/AgentWorkReceipt-Setup.exe built"
-}
-
-if ($Interactive -and -not $Force) {
-    $existing = Join-Path $InstallDir "awr-notch.exe"
-    if (Test-Path -LiteralPath $existing) {
-        Write-Host ""
-        $answer = Read-Host "Agent Work Receipt is already installed at $InstallDir. Reinstall/repair? [Y/n]"
-        if ($answer -match "^[nN]") {
-            Write-Host "SETUP_RESULT=cancelled"
-            exit 0
-        }
-    }
-}
-
-Write-Step 5 "Installing to $InstallDir"
+$installerHint = "Try running $installerExe interactively to see the error."
 $wantStartup = $Startup -or ($Interactive -and -not $NoStartup)
-# NSIS does not honour section names via /COMPONENTS; the installer reads
-# these explicit switches in .onInit. /D must stay last.
-$installerArgs = @()
-if (-not $NoShortcut) { $installerArgs += "/AWR_DESKTOP" }
-if ($wantStartup) { $installerArgs += "/AWR_STARTUP" }
-$argLine = "/S " + ($installerArgs -join " ")
-if ($argLine.Trim().Length -gt 0) { $argLine += " " }
-$argLine += "/D=$InstallDir"
-$p = Start-Process -FilePath $installerExe -ArgumentList $argLine -Wait -PassThru
-if ($p.ExitCode -ne 0) {
-    Stop-Setup "Installer exited with code $($p.ExitCode)." "Try running $installerExe interactively to see the error."
-}
-foreach ($rel in @("awr-notch.exe", "awr-daemon.exe", "WebView2Loader.dll")) {
-    if (-not (Test-Path -LiteralPath (Join-Path $InstallDir $rel))) {
-        Stop-Setup "Installed file is missing: $rel" "Run $installerExe interactively and check the install directory."
+
+if ($FromRelease) {
+    Confirm-Reinstall
+    Write-Step 1 "Downloading the latest release"
+    $tempRoot = $env:TEMP
+    if (-not $tempRoot) { $tempRoot = [System.IO.Path]::GetTempPath() }
+    $tempDir = Join-Path $tempRoot ("awr-setup-" + [guid]::NewGuid().ToString("N"))
+    try {
+        try {
+            New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
+        } catch {
+            Stop-Setup "Could not create a temporary directory under $tempRoot." "Check that %TEMP% is writable and try again."
+        }
+        $installerExe = Join-Path $tempDir "AgentWorkReceipt-Setup.exe"
+        $sumsFile = Join-Path $tempDir "SHA256SUMS.txt"
+        $baseUrl = "https://github.com/$ReleaseRepo/releases/latest/download"
+        # GitHub requires TLS 1.2; Windows PowerShell 5.1 can default to older protocols.
+        try {
+            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.ServicePointManager]::SecurityProtocol
+        } catch {}
+        $prevProgress = $ProgressPreference
+        try {
+            $ProgressPreference = "SilentlyContinue"
+            Invoke-WebRequest -UseBasicParsing -Uri "$baseUrl/AgentWorkReceipt-Setup.exe" -OutFile $installerExe
+            Invoke-WebRequest -UseBasicParsing -Uri "$baseUrl/SHA256SUMS.txt" -OutFile $sumsFile
+        } catch {
+            Stop-Setup "Could not download the release assets from $baseUrl." "A release may not be published yet, or this PC is offline. Check https://github.com/$ReleaseRepo/releases/latest, download AgentWorkReceipt-Setup.exe manually, or build from source without -FromRelease."
+        } finally {
+            $ProgressPreference = $prevProgress
+        }
+        if (-not (Test-Path -LiteralPath $installerExe) -or -not (Test-Path -LiteralPath $sumsFile)) {
+            Stop-Setup "The release download is incomplete." "Download AgentWorkReceipt-Setup.exe and SHA256SUMS.txt from https://github.com/$ReleaseRepo/releases/latest and run the installer manually."
+        }
+        $expectedHash = Get-ExpectedSha256 $sumsFile "AgentWorkReceipt-Setup.exe"
+        if (-not $expectedHash) {
+            Stop-Setup "SHA256SUMS.txt does not list AgentWorkReceipt-Setup.exe." "Download the installer and checksum from https://github.com/$ReleaseRepo/releases/latest and verify them manually."
+        }
+        $actualHash = Get-Sha256Hex $installerExe
+        if ($actualHash -ne $expectedHash) {
+            Stop-Setup "SHA-256 mismatch for AgentWorkReceipt-Setup.exe (expected $expectedHash, got $actualHash)." "Do not run the download. Try again, or verify the release assets at https://github.com/$ReleaseRepo/releases/latest."
+        }
+        Write-Ok "downloaded and verified AgentWorkReceipt-Setup.exe"
+        $wv = Test-WebView2
+        if ($wv) { Write-Ok "WebView2 Runtime $wv" } else { Write-Warn "WebView2 Runtime not detected; the native notch still works, the expanded card needs it." }
+        $oc = Test-OpenCode
+        if ($oc.Config -or $oc.Command) { Write-Ok "OpenCode detected" } else { Write-Info "OpenCode not detected; you can still install the plugin now or later." }
+
+        Write-Step 2 "Installing to $InstallDir"
+        $installerHint = "Re-download AgentWorkReceipt-Setup.exe from https://github.com/$ReleaseRepo/releases/latest and run it interactively to see the error."
+        Invoke-AppInstaller $installerExe $installerHint $wantStartup
+        Test-InstalledFiles $installerHint
+    } finally {
+        if ($tempDir -and (Test-Path -LiteralPath $tempDir)) {
+            Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
     }
+    Write-Ok "installed to $InstallDir"
+} else {
+    Write-Step 1 "Checking prerequisites"
+    if ($SkipBuild) {
+        if (-not (Test-Path -LiteralPath $installerExe)) {
+            Stop-Setup "-SkipBuild was set but $installerExe does not exist." "Run .\setup.cmd without -SkipBuild."
+        }
+        Write-Ok "existing installer found"
+        Write-Note "toolchain checks skipped (-SkipBuild)"
+    } else {
+        $nodeMajor = Get-NodeMajor
+        $cargoCmd = Get-Command cargo -ErrorAction SilentlyContinue
+        $rustcCmd = Get-Command rustc -ErrorAction SilentlyContinue
+        $makensisPath = Find-Makensis
+        $msvc = Test-MsvcToolchain
+        $missingPrereqs = @()
+        if ($nodeMajor -lt 24) { $missingPrereqs += "Node.js 24+" }
+        if (-not $cargoCmd) { $missingPrereqs += "Rust (cargo)" }
+        if (-not $rustcCmd) { $missingPrereqs += "Rust (rustc)" }
+        if (-not $msvc.VcTools) { $missingPrereqs += "MSVC C++ build tools" }
+        if (-not $msvc.WindowsSdk) { $missingPrereqs += "Windows 10/11 SDK" }
+        if (-not $makensisPath) { $missingPrereqs += "NSIS 3.x (makensis)" }
+
+        if ($missingPrereqs.Count -gt 0) {
+            if ($Silent) {
+                Stop-Setup "Missing prerequisites: $($missingPrereqs -join ', ')" "For a prebuilt install without build tools, run .\setup.cmd -Silent -FromRelease. Otherwise install the missing tools and rerun."
+            }
+            Write-Warn "Missing: $($missingPrereqs -join ', ')"
+            Write-Host ""
+            Write-Host "Install the missing tools (winget, in a new terminal afterwards):" -ForegroundColor Yellow
+            if ($nodeMajor -lt 24) { Write-Host "  winget install OpenJS.NodeJS.LTS" }
+            if (-not $cargoCmd -or -not $rustcCmd) { Write-Host "  winget install Rustlang.Rustup" }
+            if (-not $msvc.VcTools -or -not $msvc.WindowsSdk) {
+                Write-Host '  winget install Microsoft.VisualStudio.2022.BuildTools --override "--quiet --wait --norestart --add Microsoft.VisualStudio.Component.VC.Tools.x86.x64 --add Microsoft.VisualStudio.Component.Windows11SDK.22621"'
+            }
+            if (-not $makensisPath) { Write-Host "  winget install NSIS.NSIS" }
+            Write-Host ""
+            Write-Host "Then run .\setup.cmd again. For a prebuilt install without build tools, use .\setup.cmd -FromRelease." -ForegroundColor DarkGray
+            Write-Host ""
+            Write-Host "SETUP_RESULT=missing-prerequisites" -ForegroundColor Red
+            exit 1
+        }
+        Write-Ok "Node.js v$nodeMajor"
+        Write-Ok "Rust toolchain"
+        Write-Ok "MSVC C++ build tools and Windows SDK"
+        Write-Ok "NSIS at $makensisPath"
+    }
+    $wv = Test-WebView2
+    if ($wv) { Write-Ok "WebView2 Runtime $wv" } else { Write-Warn "WebView2 Runtime not detected; the native notch still works, the expanded card needs it." }
+    $oc = Test-OpenCode
+    if ($oc.Config -or $oc.Command) { Write-Ok "OpenCode detected" } else { Write-Info "OpenCode not detected; you can still install the plugin now or later." }
+
+    if ($SkipBuild) {
+        Confirm-Reinstall
+        Write-Step 2 "Installing to $InstallDir"
+    } else {
+        Write-Step 2 "Building release binaries"
+        & node (Join-Path $Root "scripts\build.mjs")
+        if ($LASTEXITCODE -ne 0) { Stop-Setup "Release build failed." "Run node scripts\build.mjs to see the full output." }
+        Write-Ok "awr-notch.exe and awr-daemon.exe built"
+
+        Write-Step 3 "Building the installer"
+        & node (Join-Path $Root "installer\build.mjs") "--skip-build"
+        if ($LASTEXITCODE -ne 0) { Stop-Setup "Installer build failed." "Check makensis is working: `"$makensisPath`"" }
+        Write-Ok "installer/AgentWorkReceipt-Setup.exe built"
+
+        Confirm-Reinstall
+        Write-Step 4 "Installing to $InstallDir"
+    }
+    Invoke-AppInstaller $installerExe $installerHint $wantStartup
+    Test-InstalledFiles $installerHint
+    Write-Ok "installed to $InstallDir"
 }
-Write-Ok "installed to $InstallDir"
+
 if ($NoShortcut) { Write-Note "desktop shortcut skipped (-NoShortcut)" }
 if ($wantStartup) {
     Write-Ok "start with Windows enabled"
@@ -417,7 +572,7 @@ if ($wantStartup) {
     }
 }
 
-Write-Step 6 "OpenCode bridge plugin"
+Write-Step $PluginStep "OpenCode bridge plugin"
 $pluginInstalled = $false
 $userProfileDir = $env:USERPROFILE
 $pluginDest = Join-Path $userProfileDir ".config\opencode\plugins\awr-bridge.js"
@@ -446,7 +601,7 @@ if ($NoPlugin) {
     Write-Note "skipped in -Silent mode; pass -Plugin to install it"
 }
 
-Write-Step 7 "Finishing up"
+Write-Step $FinishStep "Finishing up"
 if ($pluginInstalled) {
     Write-Ok "OpenCode plugin installed at $pluginDest"
     Write-Info "Restart OpenCode, then start a session."

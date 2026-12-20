@@ -65,6 +65,13 @@ const check = (label, cond, detail = "") => {
 
 const env = {
   ...process.env,
+  // Keep auto-discovery (if enabled by an inherited env var) away from real
+  // user OpenCode homes/databases; every path points inside this temp dir.
+  USERPROFILE: path.join(tmp, "home"),
+  HOME: path.join(tmp, "home"),
+  XDG_DATA_HOME: path.join(tmp, "xdg-data"),
+  LOCALAPPDATA: path.join(tmp, "localappdata"),
+  OPENCODE_DATA_DIR: path.join(tmp, "opencode-data"),
   AWR_RUST_JOURNAL: journalPath,
   AWR_RUST_JOURNAL_BACKEND: "sqlite",
   AWR_RUST_PIPE_NAME: pipeName,

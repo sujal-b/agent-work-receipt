@@ -754,17 +754,20 @@ static NATIVE_WAKE_EVENT: AtomicIsize = AtomicIsize::new(0);
 const NATIVE_SPRING_TIMER_ID: usize = 10;
 const NATIVE_IDLE_DESTROY_TIMER_ID: usize = 11;
 const NATIVE_AUTOEXPAND_TIMER_ID: usize = 12;
+const NATIVE_FIRST_RUN_TIMER_ID: usize = 13;
+const NATIVE_FIRST_RUN_DELAY_MS: u32 = 500;
 const NATIVE_PEEK_W: f64 = 456.0;
 const NATIVE_PEEK_H: f64 = 74.0;
 const NATIVE_PEEK_TTL_MS: u64 = 4800;
 const NOTCH_W_TUCKED: f64 = 108.0;
 const NOTCH_H_TUCKED: f64 = 9.0;
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 struct NotchPrefs {
     mute_peeks: bool,
     tuck_when_idle: bool,
     tucked_manual: bool,
+    first_run_seen: bool,
 }
 
 static STARTUP_ENABLED_CACHE: AtomicBool = AtomicBool::new(false);
@@ -808,17 +811,9 @@ fn notch_prefs_path(pipe_name: &str) -> Option<std::path::PathBuf> {
     )
 }
 
-fn load_notch_prefs(pipe_name: &str) -> NotchPrefs {
-    let Some(path) = notch_prefs_path(pipe_name) else {
-        return NotchPrefs::default();
-    };
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return NotchPrefs::default();
-    };
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
-        return NotchPrefs::default();
-    };
-    NotchPrefs {
+fn parse_notch_prefs(raw: &str) -> Option<NotchPrefs> {
+    let v = serde_json::from_str::<serde_json::Value>(raw).ok()?;
+    Some(NotchPrefs {
         mute_peeks: v
             .get("mute_peeks")
             .and_then(|x| x.as_bool())
@@ -831,7 +826,31 @@ fn load_notch_prefs(pipe_name: &str) -> NotchPrefs {
             .get("tucked_manual")
             .and_then(|x| x.as_bool())
             .unwrap_or(false),
-    }
+        first_run_seen: v
+            .get("first_run_seen")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false),
+    })
+}
+
+fn encode_notch_prefs(prefs: NotchPrefs) -> String {
+    serde_json::json!({
+        "mute_peeks": prefs.mute_peeks,
+        "tuck_when_idle": prefs.tuck_when_idle,
+        "tucked_manual": prefs.tucked_manual,
+        "first_run_seen": prefs.first_run_seen,
+    })
+    .to_string()
+}
+
+fn load_notch_prefs(pipe_name: &str) -> NotchPrefs {
+    let Some(path) = notch_prefs_path(pipe_name) else {
+        return NotchPrefs::default();
+    };
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return NotchPrefs::default();
+    };
+    parse_notch_prefs(&raw).unwrap_or_default()
 }
 
 fn save_notch_prefs(pipe_name: &str, prefs: NotchPrefs) {
@@ -841,12 +860,7 @@ fn save_notch_prefs(pipe_name: &str, prefs: NotchPrefs) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let json = serde_json::json!({
-        "mute_peeks": prefs.mute_peeks,
-        "tuck_when_idle": prefs.tuck_when_idle,
-        "tucked_manual": prefs.tucked_manual,
-    });
-    let _ = std::fs::write(path, json.to_string());
+    let _ = std::fs::write(path, encode_notch_prefs(prefs));
 }
 
 fn find_bundled_plugin_and_helper() -> (Option<std::path::PathBuf>, Option<std::path::PathBuf>) {
@@ -1253,6 +1267,7 @@ fn show_native_context_menu(hwnd: HWND) {
                     st.prefs.mute_peeks = !st.prefs.mute_peeks;
                     if st.prefs.mute_peeks && st.peeking {
                         st.peeking = false;
+                        st.first_run_peek = false;
                         st.peek_deadline = None;
                         native_apply_collapsed_targets(st);
                         native_set_spring_timer(st, 8);
@@ -1320,6 +1335,7 @@ struct NativeHostState {
     webview_initializing: bool,
     expanded: bool,
     peeking: bool,
+    first_run_peek: bool,
     hovered: bool,
     mouse_tracked: bool,
     peek_deadline: Option<Instant>,
@@ -3276,6 +3292,7 @@ fn native_step_timer() {
                     if now >= dl {
                         dismiss_peek = true;
                         st.peeking = false;
+                        st.first_run_peek = false;
                         st.peek_deadline = None;
                         native_apply_collapsed_targets(st);
                     } else {
@@ -3685,6 +3702,7 @@ fn native_expand() {
         }
         st.expanded = true;
         st.peeking = false;
+        st.first_run_peek = false;
         st.peek_deadline = None;
         st.spring_w.target = st.expanded_w;
         st.spring_h.target = st.expanded_h;
@@ -3750,6 +3768,7 @@ fn dismiss_native_peek() {
                 return;
             }
             st.peeking = false;
+            st.first_run_peek = false;
             st.peek_deadline = None;
             native_apply_collapsed_targets(st);
             st.last_tick = Instant::now();
@@ -3775,7 +3794,8 @@ fn handle_native_data_update() {
             peek_opt = None;
         }
         let incoming_offline = data.lamp == NativeLamp::Offline;
-        let prior_peek = if st.peeking && !incoming_offline {
+        let keep_first_run = incoming_offline && st.peeking && st.first_run_peek && !st.expanded;
+        let prior_peek = if st.peeking && (!incoming_offline || keep_first_run) {
             st.data.peek.clone()
         } else {
             None
@@ -3784,8 +3804,9 @@ fn handle_native_data_update() {
         let new_collapsed_w = st.renderer.measure_collapsed_width(&data, max_cw);
         st.data = data;
         st.data.peek = peek_opt.clone().or(prior_peek);
-        if incoming_offline {
+        if incoming_offline && !keep_first_run {
             st.peeking = false;
+            st.first_run_peek = false;
             st.peek_deadline = None;
             st.data.peek = None;
         }
@@ -3797,6 +3818,7 @@ fn handle_native_data_update() {
                 let ttl_ms = pk.ttl_ms;
                 st.data.peek = Some(pk);
                 st.peeking = true;
+                st.first_run_peek = false;
                 st.peek_paused_rem_ms = ttl_ms;
                 st.peek_deadline = if st.hovered {
                     None
@@ -3834,6 +3856,69 @@ fn handle_native_data_update() {
             }
         });
     }
+}
+
+fn first_run_peek_copy(
+    plugin_state: &str,
+    opencode_found: bool,
+    spool_found: bool,
+) -> (&'static str, &'static str, u64) {
+    if plugin_state == "connected" && !spool_found {
+        (
+            "OpenCode bridge connected",
+            "Restart OpenCode or start a session · Click to open",
+            6500,
+        )
+    } else if opencode_found && plugin_state != "connected" {
+        (
+            "Agent Work Receipt ready",
+            "Click to connect OpenCode bridge & open receipts",
+            6500,
+        )
+    } else {
+        (
+            "Agent Work Receipt ready",
+            "Click to view your local work receipts",
+            5500,
+        )
+    }
+}
+
+fn show_first_run_peek() {
+    let (plugin_state, opencode_found, spool_found) = detect_opencode_plugin_state();
+    let (headline, detail, ttl_ms) = first_run_peek_copy(plugin_state, opencode_found, spool_found);
+    NATIVE_HOST.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(st) = borrow.as_mut() else { return };
+        if st.expanded || st.peeking || st.prefs.mute_peeks {
+            return;
+        }
+        st.data.peek = Some(NativePeekInfo {
+            session_id: String::new(),
+            lamp: NativeLamp::Quiet,
+            headline: headline.to_string(),
+            source: String::new(),
+            label: detail.to_string(),
+            evidence: String::new(),
+            tone: NativeCheckTone::None,
+            ttl_ms,
+        });
+        st.peeking = true;
+        st.first_run_peek = true;
+        st.peek_paused_rem_ms = ttl_ms;
+        st.peek_deadline = if st.hovered {
+            None
+        } else {
+            Some(Instant::now() + Duration::from_millis(ttl_ms))
+        };
+        st.spring_w.target = NATIVE_PEEK_W;
+        st.spring_h.target = NATIVE_PEEK_H;
+        st.spring_r.target = 22.0;
+        st.last_tick = Instant::now();
+        native_set_spring_timer(st, 8);
+        native_render_st(st);
+        logf!("NOTCH_FIRST_RUN_PEEK active=true ttl_ms={ttl_ms}");
+    });
 }
 
 extern "system" fn native_window_proc(
@@ -3895,6 +3980,11 @@ extern "system" fn native_window_proc(
                     if do_exp {
                         native_expand();
                     }
+                    LRESULT(0)
+                }
+                NATIVE_FIRST_RUN_TIMER_ID => {
+                    let _ = KillTimer(Some(hwnd), NATIVE_FIRST_RUN_TIMER_ID);
+                    show_first_run_peek();
                     LRESULT(0)
                 }
                 _ => DefWindowProcW(hwnd, msg, w_param, l_param),
@@ -4081,6 +4171,7 @@ extern "system" fn native_window_proc(
                 let _ = KillTimer(Some(hwnd), NATIVE_SPRING_TIMER_ID);
                 let _ = KillTimer(Some(hwnd), NATIVE_IDLE_DESTROY_TIMER_ID);
                 let _ = KillTimer(Some(hwnd), NATIVE_AUTOEXPAND_TIMER_ID);
+                let _ = KillTimer(Some(hwnd), NATIVE_FIRST_RUN_TIMER_ID);
                 NATIVE_STOP.store(true, std::sync::atomic::Ordering::SeqCst);
                 native_wake_poller();
                 destroy_lazy_webview();
@@ -5053,7 +5144,14 @@ fn run_native_notch(pipe_name: &str) -> BoxResult<i32> {
     NATIVE_HOST_ACTIVE.store(true, std::sync::atomic::Ordering::SeqCst);
     NATIVE_STOP.store(false, std::sync::atomic::Ordering::SeqCst);
 
-    let init_prefs = load_notch_prefs(pipe_name);
+    let loaded_prefs = load_notch_prefs(pipe_name);
+    // Only a genuine per-user install (manageable pipe, not test/smoke mode)
+    // records first-run state and schedules the one-time welcome peek.
+    let first_run = can_manage_system_integrations(pipe_name) && !loaded_prefs.first_run_seen;
+    let mut init_prefs = loaded_prefs;
+    if first_run {
+        init_prefs.first_run_seen = true;
+    }
     let init_data = NativeNotchData::default();
     let init_cw =
         renderer.measure_collapsed_width(&init_data, native_collapsed_max_w(work, solid_forced));
@@ -5072,6 +5170,7 @@ fn run_native_notch(pipe_name: &str) -> BoxResult<i32> {
         webview_initializing: false,
         expanded: false,
         peeking: false,
+        first_run_peek: false,
         hovered: false,
         mouse_tracked: false,
         peek_deadline: None,
@@ -5105,12 +5204,25 @@ fn run_native_notch(pipe_name: &str) -> BoxResult<i32> {
     let com_init = host.com_initialized;
     let _ = com_init;
     NATIVE_HOST.with(|cell| *cell.borrow_mut() = Some(host));
+    if first_run {
+        // Persist immediately so the welcome peek happens exactly once even if
+        // the window closes before the timer fires. Write failures are ignored.
+        save_notch_prefs(pipe_name, init_prefs);
+    }
     if can_manage_system_integrations(pipe_name) {
         spawn_shell_action(hwnd, pipe_name.to_string(), "refresh_startup");
     }
 
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        if first_run {
+            let _ = SetTimer(
+                Some(hwnd),
+                NATIVE_FIRST_RUN_TIMER_ID,
+                NATIVE_FIRST_RUN_DELAY_MS,
+                None,
+            );
+        }
         if autoexpand {
             let _ = SetTimer(Some(hwnd), NATIVE_AUTOEXPAND_TIMER_ID, 2500, None);
         }
@@ -5704,6 +5816,106 @@ fn main() {
             logerr!("WEBVIEW_SHELL_FAILED {e}");
             logf!("WEBVIEW_UNAVAILABLE error={e}");
             std::process::exit(1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notch_prefs_default_is_not_first_run_seen() {
+        let prefs = NotchPrefs::default();
+        assert!(!prefs.first_run_seen);
+        assert!(!prefs.mute_peeks);
+        assert!(!prefs.tuck_when_idle);
+        assert!(!prefs.tucked_manual);
+    }
+
+    #[test]
+    fn legacy_prefs_without_first_run_seen_load_as_false() {
+        let raw = r#"{"mute_peeks":true,"tuck_when_idle":true,"tucked_manual":false}"#;
+        let prefs = parse_notch_prefs(raw).expect("valid legacy prefs");
+        assert!(prefs.mute_peeks);
+        assert!(prefs.tuck_when_idle);
+        assert!(!prefs.tucked_manual);
+        assert!(!prefs.first_run_seen);
+    }
+
+    #[test]
+    fn notch_prefs_roundtrip_preserves_first_run_seen() {
+        let prefs = NotchPrefs {
+            mute_peeks: true,
+            tuck_when_idle: false,
+            tucked_manual: true,
+            first_run_seen: true,
+        };
+        let encoded = encode_notch_prefs(prefs);
+        let decoded = parse_notch_prefs(&encoded).expect("roundtrip prefs");
+        assert_eq!(decoded, prefs);
+    }
+
+    #[test]
+    fn first_run_seen_defaults_false_for_missing_or_non_bool() {
+        let missing = parse_notch_prefs("{}").expect("empty object");
+        assert!(!missing.first_run_seen);
+        let wrong_type = parse_notch_prefs(r#"{"first_run_seen":"yes"}"#).expect("wrong type");
+        assert!(!wrong_type.first_run_seen);
+        assert!(parse_notch_prefs("not json").is_none());
+    }
+
+    #[test]
+    fn non_managed_pipe_never_resolves_prefs_path() {
+        assert!(!can_manage_system_integrations("awr-first-run-unit"));
+        assert!(!can_manage_system_integrations(
+            r"\\.\pipe\awr-first-run-unit"
+        ));
+        assert!(notch_prefs_path("awr-first-run-unit").is_none());
+        assert_eq!(
+            load_notch_prefs("awr-first-run-unit"),
+            NotchPrefs::default()
+        );
+    }
+
+    #[test]
+    fn first_run_peek_copy_stays_honest() {
+        let bridge_wait = first_run_peek_copy("connected", true, false);
+        assert_eq!(bridge_wait.0, "OpenCode bridge connected");
+        assert_eq!(
+            bridge_wait.1,
+            "Restart OpenCode or start a session · Click to open"
+        );
+        assert_eq!(bridge_wait.2, 6500);
+
+        let connect = first_run_peek_copy("missing", true, false);
+        assert_eq!(connect.0, "Agent Work Receipt ready");
+        assert!(connect.1.contains("connect"));
+        assert_eq!(connect.2, 6500);
+
+        for (state, found, spool) in [
+            ("connected", true, true),
+            ("missing", false, false),
+            ("outdated", false, false),
+            ("unknown", false, false),
+        ] {
+            let (title, detail, ttl) = first_run_peek_copy(state, found, spool);
+            assert_eq!(title, "Agent Work Receipt ready");
+            assert!(detail.contains("view"));
+            assert!(!detail.contains("connect"));
+            assert_eq!(ttl, 5500);
+        }
+
+        for state in ["connected", "missing", "outdated", "unknown"] {
+            for found in [true, false] {
+                for spool in [true, false] {
+                    let (title, detail, _) = first_run_peek_copy(state, found, spool);
+                    for text in [title, detail] {
+                        assert!(!text.contains("Verified"));
+                        assert!(!text.contains("Task completed"));
+                    }
+                }
+            }
         }
     }
 }

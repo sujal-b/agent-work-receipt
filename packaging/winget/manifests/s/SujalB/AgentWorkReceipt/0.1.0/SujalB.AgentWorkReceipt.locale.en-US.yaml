@@ -1,0 +1,24 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.10.0.schema.json
+PackageIdentifier: SujalB.AgentWorkReceipt
+PackageVersion: 0.1.0
+PackageLocale: en-US
+Publisher: SujalB
+PublisherUrl: https://github.com/sujal-b/agent-work-receipt
+PublisherSupportUrl: https://github.com/sujal-b/agent-work-receipt/issues
+Author: Agent Work Receipt contributors
+PackageName: Agent Work Receipt
+PackageUrl: https://github.com/sujal-b/agent-work-receipt
+License: MIT
+LicenseUrl: https://github.com/sujal-b/agent-work-receipt/blob/main/LICENSE
+Copyright: Copyright (c) 2026 Agent Work Receipt contributors
+ShortDescription: Local top-screen notch and work receipt for OpenCode on Windows.
+Description: "Agent Work Receipt is a Windows-only top-screen notch and local work-receipt companion for OpenCode. It shows session activity and observed checks without approving permissions, submitting answers, or writing to OpenCode data. Everything stays on this PC: no account, telemetry, or cloud service."
+Moniker: agent-work-receipt
+Tags:
+  - opencode
+  - notch
+  - work-receipt
+  - developer-tools
+  - windows
+ManifestType: defaultLocale
+ManifestVersion: 1.10.0

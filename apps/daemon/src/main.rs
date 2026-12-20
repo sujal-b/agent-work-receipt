@@ -2436,6 +2436,71 @@ impl Journal {
         }
     }
 
+    /// True only when this journal has never recorded history or user curation:
+    /// zero events, no "clear all history" marker, and no per-session
+    /// dismissals. A dismissal is evidence the user already curated history, so
+    /// an empty journal left behind by dismissing its only session is not cold
+    /// and must never trigger day-0 backfill again. Any lock or query
+    /// uncertainty reports `false` so callers fail closed.
+    fn is_cold_empty(&self) -> bool {
+        match self {
+            Journal::Jsonl(store) => {
+                let events_empty = match store.events.lock() {
+                    Ok(events) => events.is_empty(),
+                    Err(_) => return false,
+                };
+                if !events_empty {
+                    return false;
+                }
+                match store.meta.lock() {
+                    Ok(meta) => meta.cleared_before_ms == 0 && meta.dismissed.is_empty(),
+                    Err(_) => false,
+                }
+            }
+            #[cfg(feature = "sqlite")]
+            Journal::Sqlite(store) => {
+                let conn = match store.conn.lock() {
+                    Ok(conn) => conn,
+                    Err(_) => return false,
+                };
+                let has_events: i64 =
+                    match conn.query_row("SELECT EXISTS(SELECT 1 FROM events LIMIT 1)", [], |r| {
+                        r.get(0)
+                    }) {
+                        Ok(v) => v,
+                        Err(_) => return false,
+                    };
+                if has_events != 0 {
+                    return false;
+                }
+                let cleared_is_zero = match conn.query_row(
+                    "SELECT value FROM daemon_meta WHERE key = 'cleared_before_ms'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                ) {
+                    Ok(raw) => match raw.parse::<i64>() {
+                        Ok(v) => v == 0,
+                        Err(_) => return false,
+                    },
+                    Err(rusqlite::Error::QueryReturnedNoRows) => true,
+                    Err(_) => return false,
+                };
+                if !cleared_is_zero {
+                    return false;
+                }
+                let has_dismissals: i64 = match conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM dismissed_sessions LIMIT 1)",
+                    [],
+                    |r| r.get(0),
+                ) {
+                    Ok(v) => v,
+                    Err(_) => return false,
+                };
+                has_dismissals == 0
+            }
+        }
+    }
+
     fn delete_session(&self, session_id: &str) -> Result<bool, String> {
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -4481,6 +4546,108 @@ mod tests {
             proj.changed_paths,
             vec!["apps/notch/src/main.rs".to_string()]
         );
+    }
+
+    #[test]
+    fn journal_is_cold_empty_requires_zero_events_and_no_clear_marker() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("awr-cold-empty-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let make_event = || EventEnvelope {
+            event_id: format!("cold-test-{nanos}"),
+            session_id: "ses_cold_test".to_string(),
+            observed_at: now_iso(),
+            source_at: Some(now_iso()),
+            provenance: "P".to_string(),
+            event_type: "session.started".to_string(),
+            payload: json!({}),
+            payload_hash: payload_hash(&json!({})),
+            redaction_state: "no-sensitive-fields".to_string(),
+            ..Default::default()
+        };
+
+        for name in ["journal.jsonl", "journal.sqlite"] {
+            let path = dir.join(name);
+            let journal = Journal::open(&path.to_string_lossy()).unwrap();
+            assert!(
+                journal.is_cold_empty(),
+                "{name}: a fresh journal must be cold"
+            );
+            let outcome = journal.append_envelopes(&[make_event()]);
+            assert_eq!(outcome.inserted, 1, "{name}: event must be stored");
+            assert!(
+                !journal.is_cold_empty(),
+                "{name}: a journal with events is not cold"
+            );
+            journal.delete_all_local_history().unwrap();
+            assert!(
+                !journal.is_cold_empty(),
+                "{name}: a cleared journal must never be cold again"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn journal_is_cold_empty_is_false_after_dismissal_and_reopen() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("awr-cold-dismiss-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        for (idx, name) in ["dismiss.jsonl", "dismiss.sqlite"].iter().enumerate() {
+            let path = dir.join(name);
+            let path_str = path.to_string_lossy().into_owned();
+            let session_id = format!("ses_cold_dismiss_{idx}");
+            {
+                let journal = Journal::open(&path_str).unwrap();
+                assert!(
+                    journal.is_cold_empty(),
+                    "{name}: a fresh journal must be cold"
+                );
+                let payload = json!({});
+                let event = EventEnvelope {
+                    event_id: format!("cold-dismiss-{nanos}-{idx}"),
+                    session_id: session_id.clone(),
+                    observed_at: now_iso(),
+                    provenance: "P".to_string(),
+                    event_type: "session.started".to_string(),
+                    payload: payload.clone(),
+                    payload_hash: payload_hash(&payload),
+                    redaction_state: "no-sensitive-fields".to_string(),
+                    ..Default::default()
+                };
+                assert_eq!(journal.append_envelopes(&[event]).inserted, 1);
+                journal.delete_session(&session_id).unwrap();
+                assert!(journal.all_events().unwrap().is_empty());
+                assert!(
+                    journal.dismissed_cutoff_ms(&session_id) > 0,
+                    "{name}: dismissal must be recorded"
+                );
+                assert!(
+                    !journal.is_cold_empty(),
+                    "{name}: a dismissed journal is not cold even with zero events"
+                );
+            }
+            // Simulated daemon restart: reopen from disk with a fresh cache.
+            let reopened = Journal::open(&path_str).unwrap();
+            assert!(reopened.all_events().unwrap().is_empty());
+            assert!(
+                !reopened.is_cold_empty(),
+                "{name}: dismissal must persist across reopen and stay non-cold"
+            );
+            assert!(reopened.dismissed_cutoff_ms(&session_id) > 0);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
