@@ -1,14 +1,14 @@
 # Winget manifest scaffold (not yet published)
 
-This folder contains a winget-pkgs style manifest set for Agent Work Receipt
-0.1.0. It is a **scaffold only**: no package has been submitted to or published
-in `microsoft/winget-pkgs`. Do not tell users to run `winget install` for this
-package until a PR has been merged there.
+This folder contains winget-pkgs style manifest sets for Agent Work Receipt
+0.1.0 and 0.1.1. They are **scaffolds only**: no package has been submitted to
+or published in `microsoft/winget-pkgs`. Do not tell users to run `winget
+install` for this package until a PR has been merged there.
 
 ## Files
 
 ```text
-packaging/winget/manifests/s/SujalB/AgentWorkReceipt/0.1.0/
+packaging/winget/manifests/s/SujalB/AgentWorkReceipt/0.1.1/
   SujalB.AgentWorkReceipt.yaml
   SujalB.AgentWorkReceipt.installer.yaml
   SujalB.AgentWorkReceipt.locale.en-US.yaml
@@ -17,12 +17,12 @@ packaging/winget/manifests/s/SujalB/AgentWorkReceipt/0.1.0/
 The folder layout mirrors the destination in `microsoft/winget-pkgs`:
 
 ```text
-manifests/s/SujalB/AgentWorkReceipt/0.1.0/
+manifests/s/SujalB/AgentWorkReceipt/0.1.1/
 ```
 
 ## Before submitting
 
-1. Publish the `v0.1.0` GitHub release with `AgentWorkReceipt-Setup.exe` and
+1. Publish the `v0.1.1` GitHub release with `AgentWorkReceipt-Setup.exe` and
    `SHA256SUMS.txt`. If signing is configured, generate the checksums after
    signing (the release workflow already does this).
 2. Replace the placeholder `InstallerSha256` value in
@@ -32,28 +32,26 @@ manifests/s/SujalB/AgentWorkReceipt/0.1.0/
    ```powershell
    $line = Select-String -Path installer\SHA256SUMS.txt -Pattern 'AgentWorkReceipt-Setup\.exe$'
    $hash = ($line.Line -split '\s+')[0]
-   $manifest = "packaging\winget\manifests\s\SujalB\AgentWorkReceipt\0.1.0\SujalB.AgentWorkReceipt.installer.yaml"
+   $manifest = "packaging\winget\manifests\s\SujalB\AgentWorkReceipt\0.1.1\SujalB.AgentWorkReceipt.installer.yaml"
    $text = Get-Content -Raw $manifest
    $text = $text -replace 'InstallerSha256:\s*[0-9A-Fa-f]{64}', "InstallerSha256: $hash"
    [System.IO.File]::WriteAllText((Resolve-Path $manifest).Path, $text, (New-Object System.Text.UTF8Encoding($false)))
    ```
 
-   The current value
-   `0000000000000000000000000000000000000000000000000000000000000000` is an
-   intentional placeholder; it does not match any published installer and must
-   be replaced before submitting.
+   The current value matches the published `v0.1.1` installer; still verify it
+   against `SHA256SUMS.txt` after any rebuild or re-sign.
 3. Confirm the release URL, tag, and version are still correct. They assume
-   `https://github.com/sujal-b/agent-work-receipt/releases/download/v0.1.0/AgentWorkReceipt-Setup.exe`.
+   `https://github.com/sujal-b/agent-work-receipt/releases/download/v0.1.1/AgentWorkReceipt-Setup.exe`.
 4. Validate the manifest with the winget tooling or the `winget-pkgs` validation
    pipeline. For example, with a current winget CLI:
 
    ```powershell
-   winget validate --manifest packaging\winget\manifests\s\SujalB\AgentWorkReceipt\0.1.0
+   winget validate --manifest packaging\winget\manifests\s\SujalB\AgentWorkReceipt\0.1.1
    ```
 
    If your winget version does not support `--manifest`, use `winget validate`
    with the manifest folder or rely on the `microsoft/winget-pkgs` PR checks.
-5. Copy the version folder to `manifests/s/SujalB/AgentWorkReceipt/0.1.0/` in a
+5. Copy the version folder to `manifests/s/SujalB/AgentWorkReceipt/0.1.1/` in a
    fork of `microsoft/winget-pkgs` and open a PR.
 
 ## Manifest choices
@@ -63,7 +61,7 @@ manifests/s/SujalB/AgentWorkReceipt/0.1.0/
   publisher-qualified identifier before submission; update all three manifest
   files and the folder path together. The installer manifest includes
   `AppsAndFeaturesEntries` with `DisplayName: Agent Work Receipt`,
-  `Publisher: Agent Work Receipt`, and `DisplayVersion: 0.1.0` to match the
+  `Publisher: Agent Work Receipt`, and `DisplayVersion: 0.1.1` to match the
   uninstall registry entries. Keep those values in sync if the installer
   registry values change.
 - **Installer:** `InstallerType: nullsoft`, `Scope: user`, `Architecture: x64`,
