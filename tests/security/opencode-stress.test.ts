@@ -156,6 +156,7 @@ void test("awr-bridge 100x adversarial secret redaction + 10MB ReDoS bomb stays 
   const prevEnv = process.env["AWR_OPENCODE_SPOOL"];
   process.env["AWR_OPENCODE_SPOOL"] = spool;
 
+  let cleanup: void | (() => void) = undefined;
   try {
     const plugin = await loadBridge();
     const hooks: Record<string, (input: Record<string, unknown>) => Promise<void>> = {};
@@ -213,7 +214,7 @@ void test("awr-bridge 100x adversarial secret redaction + 10MB ReDoS bomb stays 
       },
     ];
 
-    await plugin.default.setup({
+    cleanup = await plugin.default.setup({
       location: { directory: "C:\\workspace\\redaction-test" },
       tool: {
         hook: (name, fn) => {
@@ -265,6 +266,8 @@ void test("awr-bridge 100x adversarial secret redaction + 10MB ReDoS bomb stays 
       `redaction + 10MB ReDoS bomb took ${elapsedMs.toFixed(1)}ms (exceeded 800ms threshold)`,
     );
   } finally {
+    if (typeof cleanup === "function") cleanup();
+    await sleep(50);
     if (prevEnv === undefined) delete process.env["AWR_OPENCODE_SPOOL"];
     else process.env["AWR_OPENCODE_SPOOL"] = prevEnv;
     await rm(tmp, { recursive: true, force: true }).catch(() => undefined);
@@ -277,6 +280,7 @@ void test("awr-bridge structured redaction: hyphenated keys, escaping, boundarie
   const prevEnv = process.env["AWR_OPENCODE_SPOOL"];
   process.env["AWR_OPENCODE_SPOOL"] = spool;
 
+  let cleanup: void | (() => void) = undefined;
   try {
     const plugin = await loadBridge();
     const hooks: Record<string, (input: Record<string, unknown>) => Promise<void>> = {};
@@ -305,7 +309,7 @@ void test("awr-bridge structured redaction: hyphenated keys, escaping, boundarie
       },
     ];
 
-    const cleanup = await plugin.default.setup({
+    cleanup = await plugin.default.setup({
       location: { directory: "C:\\workspace\\redaction-structured" },
       tool: {
         hook: (name, fn) => {
@@ -564,8 +568,9 @@ void test("awr-bridge structured redaction: hyphenated keys, escaping, boundarie
         `CRITICAL REDACTION ESCAPE: spool leaked canary "${marker}"`,
       );
     }
-    if (typeof cleanup === "function") cleanup();
   } finally {
+    if (typeof cleanup === "function") cleanup();
+    await sleep(50);
     if (prevEnv === undefined) delete process.env["AWR_OPENCODE_SPOOL"];
     else process.env["AWR_OPENCODE_SPOOL"] = prevEnv;
     await rm(tmp, { recursive: true, force: true }).catch(() => undefined);
@@ -578,10 +583,11 @@ void test("awr-bridge redaction fixes: container budget, multi-cookie, literals 
   const prevEnv = process.env["AWR_OPENCODE_SPOOL"];
   process.env["AWR_OPENCODE_SPOOL"] = spool;
 
+  let cleanup: void | (() => void) = undefined;
   try {
     const plugin = await loadBridge();
     const hooks: Record<string, (input: Record<string, unknown>) => Promise<void>> = {};
-    const cleanup = await plugin.default.setup({
+    cleanup = await plugin.default.setup({
       location: { directory: "C:\\workspace\\redaction-fixes" },
       tool: {
         hook: (name, fn) => {
@@ -692,8 +698,9 @@ void test("awr-bridge redaction fixes: container budget, multi-cookie, literals 
     for (const marker of [...cookieCanaries, ...fallbackCanaries, "SETCOOKIE999", unclosedCanary]) {
       assert.equal(raw.includes(marker), false, `redaction escape: "${marker}" leaked`);
     }
-    if (typeof cleanup === "function") cleanup();
   } finally {
+    if (typeof cleanup === "function") cleanup();
+    await sleep(50);
     if (prevEnv === undefined) delete process.env["AWR_OPENCODE_SPOOL"];
     else process.env["AWR_OPENCODE_SPOOL"] = prevEnv;
     await rm(tmp, { recursive: true, force: true }).catch(() => undefined);
@@ -706,10 +713,11 @@ void test("awr-bridge redaction scanner stays linear across adversarial shapes",
   const prevEnv = process.env["AWR_OPENCODE_SPOOL"];
   process.env["AWR_OPENCODE_SPOOL"] = spool;
 
+  let cleanup: void | (() => void) = undefined;
   try {
     const plugin = await loadBridge();
     const hooks: Record<string, (input: Record<string, unknown>) => Promise<void>> = {};
-    const cleanup = await plugin.default.setup({
+    cleanup = await plugin.default.setup({
       location: { directory: "C:\\workspace\\redaction-linear" },
       tool: {
         hook: (name, fn) => {
@@ -774,8 +782,9 @@ void test("awr-bridge redaction scanner stays linear across adversarial shapes",
         `${name} scaled super-linearly: 64KiB=${smallMs.toFixed(2)}ms 512KiB=${largeMs.toFixed(2)}ms`,
       );
     }
-    if (typeof cleanup === "function") cleanup();
   } finally {
+    if (typeof cleanup === "function") cleanup();
+    await sleep(50);
     if (prevEnv === undefined) delete process.env["AWR_OPENCODE_SPOOL"];
     else process.env["AWR_OPENCODE_SPOOL"] = prevEnv;
     await rm(tmp, { recursive: true, force: true }).catch(() => undefined);
@@ -788,10 +797,11 @@ void test("awr-bridge deterministic fuzz: 250 secret-context combinations never 
   const prevEnv = process.env["AWR_OPENCODE_SPOOL"];
   process.env["AWR_OPENCODE_SPOOL"] = spool;
 
+  let cleanup: void | (() => void) = undefined;
   try {
     const plugin = await loadBridge();
     const hooks: Record<string, (input: Record<string, unknown>) => Promise<void>> = {};
-    await plugin.default.setup({
+    cleanup = await plugin.default.setup({
       location: { directory: "C:\\workspace\\redaction-fuzz" },
       tool: {
         hook: (name, fn) => {
@@ -921,6 +931,8 @@ void test("awr-bridge deterministic fuzz: 250 secret-context combinations never 
       );
     }
   } finally {
+    if (typeof cleanup === "function") cleanup();
+    await sleep(50);
     if (prevEnv === undefined) delete process.env["AWR_OPENCODE_SPOOL"];
     else process.env["AWR_OPENCODE_SPOOL"] = prevEnv;
     await rm(tmp, { recursive: true, force: true }).catch(() => undefined);
@@ -975,6 +987,7 @@ void test("awr-bridge setup passes an AbortSignal to event.subscribe and returns
     if (typeof cleanup === "function") cleanup();
     assert.equal(subscribeOpts.signal?.aborted, true, "cleanup must abort the subscription");
   } finally {
+    await sleep(50);
     if (prevEnv === undefined) delete process.env["AWR_OPENCODE_SPOOL"];
     else process.env["AWR_OPENCODE_SPOOL"] = prevEnv;
     await rm(tmp, { recursive: true, force: true }).catch(() => undefined);
@@ -987,6 +1000,7 @@ void test("awr-bridge 100x burst: 10,000 mixed/orphaned/circular events complete
   const prevEnv = process.env["AWR_OPENCODE_SPOOL"];
   process.env["AWR_OPENCODE_SPOOL"] = spool;
 
+  let cleanup: void | (() => void) = undefined;
   try {
     const plugin = await loadBridge();
     const hooks: Record<string, (input: Record<string, unknown>) => Promise<void>> = {};
@@ -998,7 +1012,7 @@ void test("awr-bridge 100x burst: 10,000 mixed/orphaned/circular events complete
     const heapBefore = process.memoryUsage().heapUsed;
     const t0 = performance.now();
 
-    await plugin.default.setup({
+    cleanup = await plugin.default.setup({
       location: { directory: "C:\\workspace\\burst" },
       tool: {
         hook: (name, fn) => {
@@ -1071,6 +1085,8 @@ void test("awr-bridge 100x burst: 10,000 mixed/orphaned/circular events complete
       `bridge burst heap delta ${heapDeltaMiB.toFixed(2)} MiB exceeded 64 MiB threshold`,
     );
   } finally {
+    if (typeof cleanup === "function") cleanup();
+    await sleep(80);
     if (prevEnv === undefined) delete process.env["AWR_OPENCODE_SPOOL"];
     else process.env["AWR_OPENCODE_SPOOL"] = prevEnv;
     await rm(tmp, { recursive: true, force: true }).catch(() => undefined);

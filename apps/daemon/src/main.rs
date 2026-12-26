@@ -4,7 +4,7 @@ mod watcher;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -41,6 +41,9 @@ const UNKNOWN_ID: &str = "unknown";
 const ERROR_PIPE_CONNECTED: u32 = 535;
 const MAX_CHANGED_PATHS: usize = 200;
 const MAX_EVENTS_FOR_PROJECTION: usize = 10000;
+const PROJECTION_CACHE_CAP: usize = 64;
+const DEFAULT_MAX_SQLITE_EVENTS: usize = 250_000;
+const DEFAULT_RETENTION_DAYS: u64 = 90;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct EventSource {
@@ -1427,7 +1430,7 @@ fn project_receipt(
         .unwrap_or(false);
     if truncation_surfaced {
         let (total, evaluated) = truncated.unwrap();
-        let message = format!("Evidence truncated: this receipt covers the first {evaluated} of {total} events; later events were not evaluated.");
+        let message = format!("Evidence truncated: this receipt covers the latest {evaluated} of {total} events; earlier events were not evaluated.");
         if !unknowns.contains(&message) {
             unknowns.push(message);
         }
@@ -1867,9 +1870,66 @@ struct JournalCache {
     sorted_summaries: Vec<SessionSummaryDto>,
     sources: Vec<SourceDto>,
     projections: HashMap<String, ReceiptProjection>,
+    projection_lru: VecDeque<String>,
     titles: HashMap<String, String>,
     workspaces: HashMap<String, String>,
     git_diffs: HashMap<String, GitDiffSnapshot>,
+}
+
+impl JournalCache {
+    fn touch_projection_lru(&mut self, session_id: &str) {
+        if self.projection_lru.back().map(String::as_str) == Some(session_id) {
+            return;
+        }
+        self.projection_lru.retain(|id| id != session_id);
+        self.projection_lru.push_back(session_id.to_string());
+    }
+
+    fn get_projection(&mut self, session_id: &str) -> Option<ReceiptProjection> {
+        let proj = self.projections.get(session_id).cloned()?;
+        self.touch_projection_lru(session_id);
+        Some(proj)
+    }
+
+    fn put_projection(&mut self, session_id: String, proj: ReceiptProjection) {
+        if self.projections.contains_key(&session_id) {
+            self.projections.insert(session_id.clone(), proj);
+            self.touch_projection_lru(&session_id);
+            return;
+        }
+        while self.projections.len() >= PROJECTION_CACHE_CAP {
+            if let Some(evicted) = self.projection_lru.pop_front() {
+                self.projections.remove(&evicted);
+            } else {
+                self.projections.clear();
+                break;
+            }
+        }
+        self.projection_lru.push_back(session_id.clone());
+        self.projections.insert(session_id, proj);
+    }
+
+    fn remove_projection(&mut self, session_id: &str) {
+        if self.projections.remove(session_id).is_some() {
+            self.projection_lru.retain(|id| id != session_id);
+        }
+    }
+}
+
+fn extract_workspace_label_hash(ev: &EventEnvelope) -> Option<String> {
+    if !matches!(
+        ev.event_type.as_str(),
+        "session.started" | "workspace.association_observed"
+    ) {
+        return None;
+    }
+    payload_obj(ev).and_then(|p| non_empty_string(p.get("workspace_label_hash")))
+}
+
+fn backfill_workspace_label_hash(proj: &mut ReceiptProjection, hash: String) {
+    proj.workspace_label_hash = Some(hash);
+    proj.unknowns
+        .retain(|u| u != "Workspace association not observed.");
 }
 
 struct AppendOutcome {
@@ -2131,7 +2191,7 @@ impl Journal {
                                 events.push(stored);
                                 inserted += 1;
                                 cache.dirty_sessions.insert(touched_sid.clone());
-                                cache.projections.remove(&touched_sid);
+                                cache.remove_projection(&touched_sid);
                             }
                         }
                         Err(e) => {
@@ -2217,7 +2277,7 @@ impl Journal {
                     let mut cache = store.cache.lock().unwrap();
                     for sid in touched {
                         cache.dirty_sessions.insert(sid.clone());
-                        cache.projections.remove(&sid);
+                        cache.remove_projection(&sid);
                     }
                     // New events only add sources; the incremental refresh merges them.
                 }
@@ -2572,7 +2632,7 @@ impl Journal {
                 cache
                     .sorted_summaries
                     .retain(|s| s.session_id != session_id);
-                cache.projections.remove(session_id);
+                cache.remove_projection(session_id);
                 cache.titles.remove(session_id);
                 cache.workspaces.remove(session_id);
                 cache.git_diffs.remove(session_id);
@@ -2625,7 +2685,7 @@ impl Journal {
                 cache
                     .sorted_summaries
                     .retain(|s| s.session_id != session_id);
-                cache.projections.remove(session_id);
+                cache.remove_projection(session_id);
                 cache.titles.remove(session_id);
                 cache.workspaces.remove(session_id);
                 cache.git_diffs.remove(session_id);
@@ -2726,6 +2786,136 @@ impl Journal {
         }
     }
 
+    /// Conservative retention helper: only prunes non-live sessions older than
+    /// `max_age_days` when total stored events strictly exceed `max_events`.
+    fn prune_old_events_if_needed(
+        &self,
+        max_events: usize,
+        max_age_days: u64,
+    ) -> Result<usize, String> {
+        if max_events == 0 {
+            return Ok(0);
+        }
+        #[cfg(feature = "sqlite")]
+        if let Journal::Sqlite(store) = self {
+            let total: usize = {
+                let conn = store.conn.lock().unwrap();
+                conn.query_row("SELECT COUNT(*) FROM events", [], |r| r.get::<_, i64>(0))
+                    .map_err(|e| e.to_string())? as usize
+            };
+            if total <= max_events {
+                return Ok(0);
+            }
+            let live_sids: HashSet<String> = self
+                .cached_summaries_and_sources()
+                .map(|(sums, _)| {
+                    sums.into_iter()
+                        .filter(|s| matches!(s.lifecycle.as_str(), "active" | "waiting_reported"))
+                        .map(|s| s.session_id)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            let age_ms = (max_age_days as i64).saturating_mul(86_400_000);
+            let cutoff_ms = now_ms.saturating_sub(age_ms);
+
+            let (pruned_sids, deleted_events) = {
+                let mut conn = store.conn.lock().unwrap();
+                let candidates: Vec<(String, String, usize)> = {
+                    let mut stmt = conn
+                        .prepare(
+                            "SELECT session_id, MAX(observed_at), COUNT(*) FROM events GROUP BY session_id ORDER BY MAX(observed_at) ASC",
+                        )
+                        .map_err(|e| e.to_string())?;
+                    let rows = stmt
+                        .query_map([], |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, i64>(2)? as usize,
+                            ))
+                        })
+                        .map_err(|e| e.to_string())?;
+                    rows.flatten().collect()
+                };
+                let mut remaining = total;
+                let mut to_prune: Vec<String> = Vec::new();
+                for (sid, max_obs, count) in candidates {
+                    if remaining <= max_events {
+                        break;
+                    }
+                    if live_sids.contains(&sid) {
+                        continue;
+                    }
+                    let Some(obs_ms) = parse_time_ms(&max_obs) else {
+                        continue;
+                    };
+                    if obs_ms >= cutoff_ms {
+                        continue;
+                    }
+                    to_prune.push(sid);
+                    remaining = remaining.saturating_sub(count);
+                }
+                if to_prune.is_empty() {
+                    return Ok(0);
+                }
+                let tx = conn.transaction().map_err(|e| e.to_string())?;
+                let mut removed = 0usize;
+                for sid in &to_prune {
+                    removed += tx
+                        .execute(
+                            "DELETE FROM events WHERE session_id = ?1",
+                            rusqlite::params![sid],
+                        )
+                        .map_err(|e| e.to_string())?;
+                    tx.execute(
+                        "DELETE FROM session_titles WHERE session_id = ?1",
+                        rusqlite::params![sid],
+                    )
+                    .map_err(|e| e.to_string())?;
+                    tx.execute(
+                        "DELETE FROM session_workspaces WHERE session_id = ?1",
+                        rusqlite::params![sid],
+                    )
+                    .map_err(|e| e.to_string())?;
+                    tx.execute(
+                        "DELETE FROM session_git_diffs WHERE session_id = ?1",
+                        rusqlite::params![sid],
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+                tx.commit().map_err(|e| e.to_string())?;
+                (to_prune, removed)
+            };
+
+            let mut cache = store.cache.lock().unwrap();
+            let pruned_set: HashSet<String> = pruned_sids.iter().cloned().collect();
+            for sid in &pruned_sids {
+                cache.summaries_by_id.remove(sid);
+                cache.remove_projection(sid);
+                cache.titles.remove(sid);
+                cache.workspaces.remove(sid);
+                cache.git_diffs.remove(sid);
+                cache.dirty_sessions.remove(sid);
+            }
+            cache
+                .sorted_summaries
+                .retain(|s| !pruned_set.contains(&s.session_id));
+            cache.dirty_sources = true;
+            if let Ok(mut m) = opencode_meta_map().lock() {
+                for sid in &pruned_sids {
+                    m.remove(sid);
+                }
+            }
+            return Ok(deleted_events);
+        }
+        let _ = max_age_days;
+        Ok(0)
+    }
+
     fn events_for_session(&self, session_id: &str) -> Result<(Vec<EventEnvelope>, usize), String> {
         match self {
             Journal::Jsonl(store) => {
@@ -2743,6 +2933,10 @@ impl Journal {
                         .cmp(&b.observed_at)
                         .then(event_lifecycle_rank(a).cmp(&event_lifecycle_rank(b)))
                 });
+                if out.len() > MAX_EVENTS_FOR_PROJECTION {
+                    let drop_n = out.len() - MAX_EVENTS_FOR_PROJECTION;
+                    out.drain(0..drop_n);
+                }
                 Ok((out, total))
             }
             #[cfg(feature = "sqlite")]
@@ -2755,8 +2949,10 @@ impl Journal {
                         |r| r.get(0),
                     )
                     .map_err(|e| e.to_string())?;
+                // Fetch the newest MAX_EVENTS_FOR_PROJECTION events so long sessions stay live,
+                // then reverse back into chronological ascending order.
                 let mut stmt = conn
-                    .prepare_cached("SELECT envelope_json FROM events WHERE session_id = ?1 ORDER BY observed_at ASC, seq ASC LIMIT ?2")
+                    .prepare_cached("SELECT envelope_json FROM events WHERE session_id = ?1 ORDER BY observed_at DESC, seq DESC LIMIT ?2")
                     .map_err(|e| e.to_string())?;
                 let rows = stmt
                     .query_map(
@@ -2769,7 +2965,42 @@ impl Journal {
                     let text = row.map_err(|e| e.to_string())?;
                     out.push(serde_json::from_str(&text).map_err(|e| e.to_string())?);
                 }
+                out.reverse();
                 Ok((out, total as usize))
+            }
+        }
+    }
+
+    fn earliest_workspace_label_hash(&self, session_id: &str) -> Option<String> {
+        match self {
+            Journal::Jsonl(store) => {
+                let mut evs: Vec<EventEnvelope> = store
+                    .events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|e| e.session_id == session_id)
+                    .cloned()
+                    .collect();
+                evs.sort_by(|a, b| {
+                    a.observed_at
+                        .cmp(&b.observed_at)
+                        .then(event_lifecycle_rank(a).cmp(&event_lifecycle_rank(b)))
+                });
+                evs.iter().find_map(extract_workspace_label_hash)
+            }
+            #[cfg(feature = "sqlite")]
+            Journal::Sqlite(store) => {
+                let conn = store.conn.lock().unwrap();
+                let raw: String = conn
+                    .query_row(
+                        "SELECT envelope_json FROM events WHERE session_id = ?1 ORDER BY observed_at ASC, seq ASC LIMIT 1",
+                        rusqlite::params![session_id],
+                        |r| r.get(0),
+                    )
+                    .ok()?;
+                let ev: EventEnvelope = serde_json::from_str(&raw).ok()?;
+                extract_workspace_label_hash(&ev)
             }
         }
     }
@@ -2777,26 +3008,24 @@ impl Journal {
     fn cached_projection(&self, session_id: &str) -> Result<Option<ReceiptProjection>, String> {
         match self {
             Journal::Jsonl(store) => {
-                let (mut events, total) = self.events_for_session(session_id)?;
+                let (events, total) = self.events_for_session(session_id)?;
                 if total == 0 {
                     return Ok(None);
                 }
                 let truncated = if total > MAX_EVENTS_FOR_PROJECTION {
-                    events.truncate(MAX_EVENTS_FOR_PROJECTION);
                     Some((total as i64, MAX_EVENTS_FOR_PROJECTION as i64))
                 } else {
                     None
                 };
-                let proj = project_receipt(&events, 1, truncated);
+                let mut proj = project_receipt(&events, 1, truncated);
+                if truncated.is_some() && proj.workspace_label_hash.is_none() {
+                    if let Some(hash) = self.earliest_workspace_label_hash(session_id) {
+                        backfill_workspace_label_hash(&mut proj, hash);
+                    }
+                }
                 {
                     let mut cache = store.cache.lock().unwrap();
-                    if cache.projections.len() >= 16 && !cache.projections.contains_key(session_id)
-                    {
-                        cache.projections.clear();
-                    }
-                    cache
-                        .projections
-                        .insert(session_id.to_string(), proj.clone());
+                    cache.put_projection(session_id.to_string(), proj.clone());
                 }
                 Ok(Some(proj))
             }
@@ -2815,36 +3044,34 @@ impl Journal {
                     return Ok(None);
                 }
                 {
-                    let cache = store.cache.lock().unwrap();
+                    let mut cache = store.cache.lock().unwrap();
                     if cache.initialized
                         && !cache.dirty_sessions.contains(session_id)
                         && current_max <= cache.synced_seq
                     {
-                        if let Some(proj) = cache.projections.get(session_id) {
-                            return Ok(Some(proj.clone()));
+                        if let Some(proj) = cache.get_projection(session_id) {
+                            return Ok(Some(proj));
                         }
                     }
                 }
-                let (mut events, total) = self.events_for_session(session_id)?;
+                let (events, total) = self.events_for_session(session_id)?;
                 if total == 0 {
                     return Ok(None);
                 }
                 let truncated = if total > MAX_EVENTS_FOR_PROJECTION {
-                    events.truncate(MAX_EVENTS_FOR_PROJECTION);
                     Some((total as i64, MAX_EVENTS_FOR_PROJECTION as i64))
                 } else {
                     None
                 };
-                let proj = project_receipt(&events, 1, truncated);
+                let mut proj = project_receipt(&events, 1, truncated);
+                if truncated.is_some() && proj.workspace_label_hash.is_none() {
+                    if let Some(hash) = self.earliest_workspace_label_hash(session_id) {
+                        backfill_workspace_label_hash(&mut proj, hash);
+                    }
+                }
                 {
                     let mut cache = store.cache.lock().unwrap();
-                    if cache.projections.len() >= 16 && !cache.projections.contains_key(session_id)
-                    {
-                        cache.projections.clear();
-                    }
-                    cache
-                        .projections
-                        .insert(session_id.to_string(), proj.clone());
+                    cache.put_projection(session_id.to_string(), proj.clone());
                 }
                 Ok(Some(proj))
             }
@@ -3019,7 +3246,7 @@ impl Journal {
                     let diff_opt = cache.git_diffs.get(&sid).cloned();
                     apply_git_diff_to_summary(&mut sum, diff_opt.as_ref());
                     cache.summaries_by_id.insert(sid.clone(), sum);
-                    cache.projections.remove(&sid);
+                    cache.remove_projection(&sid);
                 }
                 let mut sorted: Vec<SessionSummaryDto> =
                     cache.summaries_by_id.values().cloned().collect();
@@ -3689,6 +3916,8 @@ fn handle_line(
                         reg.git_snapshots.clear();
                         reg.git_repo_files.clear();
                         reg.git_session_sigs.clear();
+                        reg.git_backoffs.clear();
+                        reg.git_epoch = reg.git_epoch.wrapping_add(1);
                     }
                     (
                         ok_response(&id, json!({"deleted_events": deleted_events})).to_string(),
@@ -4069,19 +4298,16 @@ fn open_daemon_update_event(pipe_name: &str) -> Option<windows_sys::Win32::Found
     }
 }
 
-fn trim_working_set() {
-    #[cfg(windows)]
-    unsafe {
-        extern "system" {
-            fn SetProcessWorkingSetSize(
-                hProcess: windows_sys::Win32::Foundation::HANDLE,
-                dwMinimumWorkingSetSize: usize,
-                dwMaximumWorkingSetSize: usize,
-            ) -> i32;
-        }
-        let h = windows_sys::Win32::System::Threading::GetCurrentProcess();
-        let _ = SetProcessWorkingSetSize(h, usize::MAX, usize::MAX);
-    }
+fn parse_retention_config() -> (usize, u64) {
+    let max_events = std::env::var("AWR_RUST_MAX_EVENTS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(DEFAULT_MAX_SQLITE_EVENTS);
+    let max_age_days = std::env::var("AWR_RUST_RETENTION_DAYS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_RETENTION_DAYS);
+    (max_events, max_age_days)
 }
 
 fn start_auto_watcher(
@@ -4098,49 +4324,66 @@ fn start_auto_watcher(
         Some(ms) => ms.clamp(100, 30_000),
         None => 15_000,
     };
+    let (max_events, retention_days) = parse_retention_config();
     eprintln!(
         "AUTO_WATCH enabled wait_ms={wait_ms} dirs={} auto_discover={auto_discover}",
-        initial_homes.watch_dirs.len()
+        initial_homes.watch_targets.len()
     );
     std::thread::spawn(move || {
         let mut watcher = watcher::MultiDirWatcher::new();
         let mut cached_homes = initial_homes;
         let mut last_discover = std::time::Instant::now();
+        let mut last_git_probe = std::time::Instant::now();
+        let mut last_prune = std::time::Instant::now();
         let update_ev = open_daemon_update_event(&pipe_name);
         let enabled = adapters::enabled_adapters();
+        let signal_update = |ev: Option<windows_sys::Win32::Foundation::HANDLE>| {
+            if let Some(h) = ev {
+                unsafe {
+                    windows_sys::Win32::System::Threading::SetEvent(h);
+                }
+            }
+        };
         loop {
-            watcher.sync_dirs(&cached_homes.watch_dirs);
+            watcher.sync_targets(&cached_homes.watch_targets);
             let triggered = watcher.wait_for_change(wait_ms);
             let mut signaled = false;
+            let mut spool_ins = 0usize;
             if enabled.opencode {
-                let spool_ins = adapters::ingest_opencode_spool_fast(&journal, &registry);
+                spool_ins = adapters::ingest_opencode_spool_fast(&journal, &registry);
                 if spool_ins > 0 {
-                    if let Some(h) = update_ev {
-                        unsafe {
-                            windows_sys::Win32::System::Threading::SetEvent(h);
-                        }
-                    }
+                    signal_update(update_ev);
                     signaled = true;
                 }
             }
-            let total_ins = if auto_discover {
+            if auto_discover {
                 if !triggered || last_discover.elapsed() >= std::time::Duration::from_secs(30) {
                     cached_homes = adapters::discover_local_homes();
                     last_discover = std::time::Instant::now();
                 }
-                adapters::ingest_all_auto_with_homes(&journal, &registry, &cached_homes)
-            } else {
-                0
-            };
-            if total_ins > 0 && !signaled {
-                if let Some(h) = update_ev {
-                    unsafe {
-                        windows_sys::Win32::System::Threading::SetEvent(h);
+                let db_ins =
+                    adapters::ingest_opencode_dbs_with_homes(&journal, &registry, &cached_homes);
+                if db_ins > 0 && !signaled {
+                    signal_update(update_ev);
+                    signaled = true;
+                }
+                // Run git probing off the hot spool/DB ingestion path and without holding
+                // the registry mutex across subprocess execution.
+                let git_due = !triggered
+                    || last_git_probe.elapsed() >= std::time::Duration::from_secs(2)
+                    || (spool_ins == 0 && db_ins == 0);
+                if git_due {
+                    let git_ins =
+                        adapters::corroborate_git_workspaces_detached(&journal, &registry);
+                    last_git_probe = std::time::Instant::now();
+                    if git_ins > 0 && !signaled {
+                        signal_update(update_ev);
                     }
                 }
-            }
-            if !triggered && total_ins == 0 {
-                trim_working_set();
+                if !triggered && last_prune.elapsed() >= std::time::Duration::from_secs(3600) {
+                    let _ = journal.prune_old_events_if_needed(max_events, retention_days);
+                    last_prune = std::time::Instant::now();
+                }
             }
         }
     });
@@ -4417,7 +4660,6 @@ fn main() {
             auto_homes.opencode_dbs.len(),
             inserted
         );
-        trim_working_set();
     }
 
     let wide = wide_null(&pipe_name);
@@ -4428,10 +4670,8 @@ fn main() {
     if (auto_discover || spool_env_explicit) && watch_enabled {
         if !auto_discover && spool_env_explicit {
             if let Some(spool_path) = adapters::opencode_spool_path() {
-                if let Some(parent) = spool_path.parent() {
-                    auto_homes
-                        .watch_dirs
-                        .push(parent.to_string_lossy().into_owned());
+                if let Some(spec) = watcher::WatchSpec::for_spool(&spool_path) {
+                    watcher::push_or_merge_watch_spec(&mut auto_homes.watch_targets, spec);
                 }
             }
         }
@@ -4962,5 +5202,176 @@ mod tests {
         let mut d_c = mk_receipt("ses_h6_guard_compacting", "active", None, None);
         apply_opencode_meta_to_receipt_from(&mut d_c, &compact_meta);
         assert_eq!(d_c.sub_state.as_deref(), Some("compacting"));
+    }
+
+    #[test]
+    fn events_for_session_keeps_newest_tail_and_preserves_workspace_hash() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("awr-tail-trunc-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("journal.sqlite");
+        let journal = Journal::open(&db_path.to_string_lossy()).unwrap();
+        let sid = "ses_tail_10050";
+        let total = MAX_EVENTS_FOR_PROJECTION + 50;
+        let base_ms = 1_797_415_000_000i64;
+        let mut batch = Vec::with_capacity(total);
+        for i in 0..total {
+            let (event_type, payload) = if i == 0 {
+                (
+                    "session.started",
+                    json!({"workspace_label_hash": "ws_hash_earliest"}),
+                )
+            } else if i + 1 == total {
+                ("session.finished_reported", json!({"outcome": "succeeded"}))
+            } else {
+                (
+                    "workspace.change_observed",
+                    json!({"paths": [format!("src/f_{i}.ts")]}),
+                )
+            };
+            batch.push(EventEnvelope {
+                event_id: format!("ev_{i:06}"),
+                session_id: sid.to_string(),
+                observed_at: format_iso_ms(base_ms + i as i64),
+                provenance: "P".to_string(),
+                event_type: event_type.to_string(),
+                payload_hash: payload_hash(&payload),
+                payload,
+                redaction_state: "no-sensitive-fields".to_string(),
+                ..Default::default()
+            });
+        }
+        assert_eq!(journal.append_envelopes(&batch).inserted, total);
+
+        let (tail, seen_total) = journal.events_for_session(sid).unwrap();
+        assert_eq!(seen_total, total);
+        assert_eq!(tail.len(), MAX_EVENTS_FOR_PROJECTION);
+        assert_eq!(tail.first().unwrap().event_id, "ev_000050");
+        assert_eq!(
+            tail.last().unwrap().event_id,
+            format!("ev_{:06}", total - 1)
+        );
+
+        let proj = journal.cached_projection(sid).unwrap().unwrap();
+        assert_eq!(proj.lifecycle, "finished_reported");
+        assert_eq!(
+            proj.workspace_label_hash.as_deref(),
+            Some("ws_hash_earliest")
+        );
+        assert!(proj
+            .unknowns
+            .iter()
+            .any(|u| u.contains("latest 10000 of 10050")));
+        assert!(!proj
+            .unknowns
+            .iter()
+            .any(|u| u == "Workspace association not observed."));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn projection_cache_evicts_lru_instead_of_clearing_all() {
+        let mut cache = JournalCache::default();
+        let make_proj = |sid: &str| ReceiptProjection {
+            session_id: sid.to_string(),
+            revision: 1,
+            lifecycle: "active".to_string(),
+            lifecycle_certainty: "explicit".to_string(),
+            workspace_label_hash: None,
+            changed_paths: Vec::new(),
+            checks: Vec::new(),
+            unknowns: Vec::new(),
+            last_observed_at: None,
+            health: "healthy".to_string(),
+            rules_applied: Vec::new(),
+            sub_state: None,
+            failure_summary: None,
+            waiting_kind: None,
+            waiting_detail: None,
+        };
+        for i in 0..PROJECTION_CACHE_CAP {
+            let sid = format!("ses_{i:03}");
+            cache.put_projection(sid.clone(), make_proj(&sid));
+        }
+        // Touch ses_000 so ses_001 becomes the least-recently-used entry.
+        assert!(cache.get_projection("ses_000").is_some());
+
+        // Adding a 65th session must evict only ses_001 while keeping ses_000 and the rest.
+        cache.put_projection("ses_new".to_string(), make_proj("ses_new"));
+        assert_eq!(cache.projections.len(), PROJECTION_CACHE_CAP);
+        assert!(cache.projections.contains_key("ses_000"));
+        assert!(!cache.projections.contains_key("ses_001"));
+        assert!(cache.projections.contains_key("ses_new"));
+        assert!(cache.projections.contains_key("ses_063"));
+
+        cache.remove_projection("ses_000");
+        assert!(!cache.projections.contains_key("ses_000"));
+        assert_eq!(cache.projection_lru.len(), cache.projections.len());
+    }
+
+    #[test]
+    fn prune_old_events_respects_cap_age_and_live_sessions() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("awr-prune-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let journal = Journal::open(&dir.join("journal.sqlite").to_string_lossy()).unwrap();
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let old_ms = now_ms - 120 * 86_400_000;
+        let recent_ms = now_ms - 5 * 86_400_000;
+        let mk = |id: &str, sid: &str, ts: i64, et: &str| {
+            let p = json!({});
+            EventEnvelope {
+                event_id: id.to_string(),
+                session_id: sid.to_string(),
+                observed_at: format_iso_ms(ts),
+                provenance: "P".to_string(),
+                event_type: et.to_string(),
+                payload_hash: payload_hash(&p),
+                payload: p,
+                redaction_state: "no-sensitive-fields".to_string(),
+                ..Default::default()
+            }
+        };
+        let events = vec![
+            mk("e1", "ses_old_done", old_ms, "session.finished_reported"),
+            mk(
+                "e2",
+                "ses_old_live",
+                old_ms + 1000,
+                "session.waiting_reported",
+            ),
+            mk(
+                "e3",
+                "ses_recent_done",
+                recent_ms,
+                "session.finished_reported",
+            ),
+        ];
+        assert_eq!(journal.append_envelopes(&events).inserted, 3);
+        // Under cap: never deletes.
+        assert_eq!(journal.prune_old_events_if_needed(10, 90).unwrap(), 0);
+        // Over cap: deletes only old non-live session.
+        assert_eq!(journal.prune_old_events_if_needed(2, 90).unwrap(), 1);
+        let left: HashSet<String> = journal
+            .all_events()
+            .unwrap()
+            .into_iter()
+            .map(|e| e.session_id)
+            .collect();
+        assert!(!left.contains("ses_old_done"));
+        assert!(left.contains("ses_old_live"));
+        assert!(left.contains("ses_recent_done"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

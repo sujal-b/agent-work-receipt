@@ -17,7 +17,7 @@ const COLD_BACKFILL_MAX_SESSIONS: usize = 3;
 #[derive(Debug, Clone, Default)]
 pub(crate) struct DiscoveredHomes {
     pub opencode_dbs: Vec<String>,
-    pub watch_dirs: Vec<String>,
+    pub watch_targets: Vec<crate::watcher::WatchSpec>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -37,17 +37,6 @@ pub(crate) fn enabled_adapters() -> EnabledAdapters {
         }
     }
     EnabledAdapters { opencode: true }
-}
-
-fn push_unique_dir(out: &mut Vec<String>, p: &Path) {
-    if let Ok(meta) = std::fs::metadata(p) {
-        if meta.is_dir() {
-            let s = p.to_string_lossy().into_owned();
-            if !out.iter().any(|x| x.eq_ignore_ascii_case(&s)) {
-                out.push(s);
-            }
-        }
-    }
 }
 
 fn push_unique_file(out: &mut Vec<String>, p: &Path) {
@@ -121,14 +110,14 @@ pub(crate) fn discover_local_homes() -> DiscoveredHomes {
     }
 
     for db in &out.opencode_dbs {
-        if let Some(parent) = Path::new(db).parent() {
-            push_unique_dir(&mut out.watch_dirs, parent);
+        if let Some(spec) = crate::watcher::WatchSpec::for_opencode_db(Path::new(db)) {
+            crate::watcher::push_or_merge_watch_spec(&mut out.watch_targets, spec);
         }
     }
     if enabled.opencode {
         if let Some(spool) = opencode_spool_path() {
-            if let Some(parent) = spool.parent() {
-                push_unique_dir(&mut out.watch_dirs, parent);
+            if let Some(spec) = crate::watcher::WatchSpec::for_spool(&spool) {
+                crate::watcher::push_or_merge_watch_spec(&mut out.watch_targets, spec);
             }
         }
     }
@@ -199,6 +188,57 @@ pub(crate) struct SpoolFileStamp {
     modified: Option<std::time::SystemTime>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GitBackoffState {
+    pub consecutive_failures: u32,
+    pub next_allowed_at: std::time::Instant,
+}
+
+pub(crate) fn git_backoff_duration(consecutive_failures: u32) -> std::time::Duration {
+    match consecutive_failures {
+        0 => std::time::Duration::from_secs(0),
+        1 => std::time::Duration::from_secs(30),
+        2 => std::time::Duration::from_secs(120),
+        _ => std::time::Duration::from_secs(600),
+    }
+}
+
+pub(crate) fn should_skip_git_repo(
+    backoffs: &HashMap<String, GitBackoffState>,
+    root_key: &str,
+    now: std::time::Instant,
+) -> bool {
+    backoffs
+        .get(root_key)
+        .map(|b| now < b.next_allowed_at)
+        .unwrap_or(false)
+}
+
+pub(crate) fn record_git_failure(
+    backoffs: &mut HashMap<String, GitBackoffState>,
+    root_key: &str,
+    now: std::time::Instant,
+) -> std::time::Duration {
+    let count = backoffs
+        .get(root_key)
+        .map(|b| b.consecutive_failures.saturating_add(1))
+        .unwrap_or(1);
+    let delay = git_backoff_duration(count);
+    prune_hash_map(backoffs, 64);
+    backoffs.insert(
+        root_key.to_string(),
+        GitBackoffState {
+            consecutive_failures: count,
+            next_allowed_at: now + delay,
+        },
+    );
+    delay
+}
+
+pub(crate) fn record_git_success(backoffs: &mut HashMap<String, GitBackoffState>, root_key: &str) {
+    backoffs.remove(root_key);
+}
+
 #[derive(Default)]
 pub(crate) struct MultiTailRegistry {
     pub opencode_cursors: HashMap<String, i64>,
@@ -211,6 +251,8 @@ pub(crate) struct MultiTailRegistry {
     pub git_snapshots: HashMap<String, (i64, String)>,
     pub git_repo_files: HashMap<String, GitRepoFileMap>,
     pub git_session_sigs: HashMap<String, String>,
+    pub git_backoffs: HashMap<String, GitBackoffState>,
+    pub git_epoch: u64,
     pub adapter_stats: HashMap<String, IngestStats>,
     pub active_adapters: HashSet<String>,
 }
@@ -1257,11 +1299,7 @@ fn reconcile_opencode_v2_sessions(
                     meta.parent_session_id = Some(pid.to_string());
                 }
             }
-            if let Some(mid) = model_id
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .map(|s| clip_clean_chars(s, 48))
-            {
+            if let Some(mid) = model_id.as_deref().and_then(normalize_model_label) {
                 if meta.model_label.as_deref() != Some(mid.as_str()) {
                     meta.model_label = Some(mid);
                 }
@@ -1621,12 +1659,14 @@ fn run_git_bounded(root: &str, args: &[&str], timeout_ms: u64) -> Option<(i32, S
     });
     let start = std::time::Instant::now();
     let mut exit_code: Option<i32> = None;
+    let mut poll_ms = 5u64;
     while start.elapsed() < std::time::Duration::from_millis(timeout_ms) {
         if let Ok(Some(st)) = child.try_wait() {
             exit_code = Some(st.code().unwrap_or(1));
             break;
         }
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::thread::sleep(std::time::Duration::from_millis(poll_ms));
+        poll_ms = (poll_ms + 5).min(25);
     }
     if exit_code.is_none() {
         let _ = child.kill();
@@ -1998,9 +2038,17 @@ fn file_mtime_ms(path: &Path) -> i64 {
         .unwrap_or(0)
 }
 
-fn corroborate_git_workspaces(journal: &Journal, reg: &mut MultiTailRegistry) -> usize {
+struct GitProbeState {
+    epoch: u64,
+    repo_files: HashMap<String, GitRepoFileMap>,
+    snapshots: HashMap<String, (i64, String)>,
+    session_sigs: HashMap<String, String>,
+    backoffs: HashMap<String, GitBackoffState>,
+}
+
+fn collect_git_root_sessions(journal: &Journal) -> Vec<GitRootSessions> {
     let Ok((summaries, _)) = journal.cached_summaries_and_sources() else {
-        return 0;
+        return Vec::new();
     };
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -2024,7 +2072,7 @@ fn corroborate_git_workspaces(journal: &Journal, reg: &mut MultiTailRegistry) ->
         }
     }
     if pairs.is_empty() {
-        return 0;
+        return Vec::new();
     }
     let mut root_sessions: Vec<GitRootSessions> = Vec::new();
     for (sid, cwd, is_active) in pairs {
@@ -2039,32 +2087,70 @@ fn corroborate_git_workspaces(journal: &Journal, reg: &mut MultiTailRegistry) ->
             root_sessions.push((key, root_str, vec![(sid, is_active)]));
         }
     }
-    let mut total_inserted = 0usize;
-    for (root_key, root_str, sids) in &root_sessions {
+    root_sessions
+}
+
+struct GitProbeDelta {
+    inserted: usize,
+    succeeded_roots: Vec<String>,
+    failed_roots: Vec<String>,
+    repo_files: HashMap<String, GitRepoFileMap>,
+    snapshots: HashMap<String, (i64, String)>,
+    session_sigs: HashMap<String, String>,
+}
+
+fn probe_git_roots(
+    journal: &Journal,
+    root_sessions: &[GitRootSessions],
+    state: &GitProbeState,
+    reg_guard: Option<&Arc<Mutex<MultiTailRegistry>>>,
+) -> GitProbeDelta {
+    let now = std::time::Instant::now();
+    let mut delta = GitProbeDelta {
+        inserted: 0,
+        succeeded_roots: Vec::new(),
+        failed_roots: Vec::new(),
+        repo_files: HashMap::new(),
+        snapshots: HashMap::new(),
+        session_sigs: HashMap::new(),
+    };
+    for (root_key, root_str, sids) in root_sessions {
+        if should_skip_git_repo(&state.backoffs, root_key, now) {
+            continue;
+        }
         let root = Path::new(root_str);
         let stamp_ms = git_index_stamp_ms(root);
         let snap_key = format!("root::{root_key}");
         let Some((code, raw)) =
             run_git_bounded(root_str, &["status", "--porcelain=v1", "-uall"], 2000)
         else {
+            delta.failed_roots.push(root_key.clone());
             continue;
         };
         if code != 0 {
+            delta.failed_roots.push(root_key.clone());
             continue;
         }
         let paths = parse_git_porcelain(&raw);
         let file_ms = max_dirty_mtime_ms(root, &paths);
         let effective_ms = file_ms.max(stamp_ms);
         let Some(repo_snap) = build_git_diff_snapshot(root, root_str, &paths) else {
+            delta.failed_roots.push(root_key.clone());
             continue;
         };
+        delta.succeeded_roots.push(root_key.clone());
+        if let Some(reg_arc) = reg_guard {
+            if reg_arc.lock().unwrap().git_epoch != state.epoch {
+                return delta;
+            }
+        }
         let mut cur_files: GitRepoFileMap = HashMap::with_capacity(repo_snap.files.len());
         for f in &repo_snap.files {
             let mt = file_mtime_ms(&root.join(&f.path));
             cur_files.insert(f.path.clone(), (f.added, f.deleted, f.binary, mt));
         }
 
-        let delta_paths: Vec<String> = if let Some(prev_files) = reg.git_repo_files.get(root_key) {
+        let delta_paths: Vec<String> = if let Some(prev_files) = state.repo_files.get(root_key) {
             cur_files
                 .iter()
                 .filter(|(p, sig)| prev_files.get(*p) != Some(*sig))
@@ -2073,8 +2159,7 @@ fn corroborate_git_workspaces(journal: &Journal, reg: &mut MultiTailRegistry) ->
         } else {
             Vec::new()
         };
-        prune_hash_map(&mut reg.git_repo_files, 64);
-        reg.git_repo_files.insert(root_key.clone(), cur_files);
+        delta.repo_files.insert(root_key.clone(), cur_files);
 
         if !delta_paths.is_empty() {
             let paths_hash = sha256_hex(&format!("{}:{}", effective_ms, delta_paths.join("\n")));
@@ -2102,7 +2187,7 @@ fn corroborate_git_workspaces(journal: &Journal, reg: &mut MultiTailRegistry) ->
                     "workspace.change_observed",
                     json!({"paths": delta_paths, "change_kind": "modified"}),
                 );
-                total_inserted += journal.append_envelopes(&[ev]).inserted;
+                delta.inserted += journal.append_envelopes(&[ev]).inserted;
             }
         }
 
@@ -2119,9 +2204,9 @@ fn corroborate_git_workspaces(journal: &Journal, reg: &mut MultiTailRegistry) ->
             repo_snap.deleted,
             sig_parts.join("\n")
         ));
-        let prev_sig = reg.git_snapshots.get(&snap_key).map(|x| x.1.clone());
-        prune_hash_map(&mut reg.git_snapshots, 128);
-        reg.git_snapshots
+        let prev_sig = state.snapshots.get(&snap_key).map(|x| x.1.clone());
+        delta
+            .snapshots
             .insert(snap_key, (effective_ms, state_sig.clone()));
         let changed = prev_sig.as_deref() != Some(state_sig.as_str()) || !delta_paths.is_empty();
         for (sid, _) in sids {
@@ -2132,17 +2217,102 @@ fn corroborate_git_workspaces(journal: &Journal, reg: &mut MultiTailRegistry) ->
                 .map(|p| p.changed_paths)
                 .unwrap_or_default();
             let sess_sig = sha256_hex(&format!("{}:{}", state_sig, session_paths.join("\n")));
-            if changed
-                || reg.git_session_sigs.get(sid).map(String::as_str) != Some(sess_sig.as_str())
+            if changed || state.session_sigs.get(sid).map(String::as_str) != Some(sess_sig.as_str())
             {
                 let scoped = filter_git_diff_for_session(&repo_snap, root, &session_paths);
                 journal.set_session_git_diff(sid, &scoped);
-                prune_hash_map(&mut reg.git_session_sigs, 2048);
-                reg.git_session_sigs.insert(sid.clone(), sess_sig);
+                delta.session_sigs.insert(sid.clone(), sess_sig);
             }
         }
     }
-    total_inserted
+    delta
+}
+
+fn apply_git_probe_delta(reg: &mut MultiTailRegistry, epoch: u64, delta: GitProbeDelta) {
+    if reg.git_epoch != epoch {
+        return;
+    }
+    let now = std::time::Instant::now();
+    for root_key in delta.failed_roots {
+        record_git_failure(&mut reg.git_backoffs, &root_key, now);
+    }
+    for root_key in delta.succeeded_roots {
+        record_git_success(&mut reg.git_backoffs, &root_key);
+    }
+    for (k, v) in delta.repo_files {
+        prune_hash_map(&mut reg.git_repo_files, 64);
+        reg.git_repo_files.insert(k, v);
+    }
+    for (k, v) in delta.snapshots {
+        prune_hash_map(&mut reg.git_snapshots, 128);
+        reg.git_snapshots.insert(k, v);
+    }
+    for (k, v) in delta.session_sigs {
+        prune_hash_map(&mut reg.git_session_sigs, 2048);
+        reg.git_session_sigs.insert(k, v);
+    }
+}
+
+fn snapshot_git_probe_state(
+    reg: &MultiTailRegistry,
+    root_sessions: &[GitRootSessions],
+) -> GitProbeState {
+    let mut repo_files = HashMap::new();
+    let mut snapshots = HashMap::new();
+    let mut session_sigs = HashMap::new();
+    for (root_key, _, sids) in root_sessions {
+        if let Some(m) = reg.git_repo_files.get(root_key) {
+            repo_files.insert(root_key.clone(), m.clone());
+        }
+        let snap_key = format!("root::{root_key}");
+        if let Some(s) = reg.git_snapshots.get(&snap_key) {
+            snapshots.insert(snap_key, s.clone());
+        }
+        for (sid, _) in sids {
+            if let Some(sig) = reg.git_session_sigs.get(sid) {
+                session_sigs.insert(sid.clone(), sig.clone());
+            }
+        }
+    }
+    GitProbeState {
+        epoch: reg.git_epoch,
+        repo_files,
+        snapshots,
+        session_sigs,
+        backoffs: reg.git_backoffs.clone(),
+    }
+}
+
+fn corroborate_git_workspaces(journal: &Journal, reg: &mut MultiTailRegistry) -> usize {
+    let root_sessions = collect_git_root_sessions(journal);
+    if root_sessions.is_empty() {
+        return 0;
+    }
+    let state = snapshot_git_probe_state(reg, &root_sessions);
+    let delta = probe_git_roots(journal, &root_sessions, &state, None);
+    let inserted = delta.inserted;
+    apply_git_probe_delta(reg, state.epoch, delta);
+    inserted
+}
+
+/// Probe git workspaces without holding the `MultiTailRegistry` mutex across subprocess calls.
+pub(crate) fn corroborate_git_workspaces_detached(
+    journal: &Journal,
+    registry: &Arc<Mutex<MultiTailRegistry>>,
+) -> usize {
+    let root_sessions = collect_git_root_sessions(journal);
+    if root_sessions.is_empty() {
+        return 0;
+    }
+    let state = {
+        let reg = registry.lock().unwrap();
+        snapshot_git_probe_state(&reg, &root_sessions)
+    };
+    let delta = probe_git_roots(journal, &root_sessions, &state, Some(registry));
+    let inserted = delta.inserted;
+    let mut reg = registry.lock().unwrap();
+    apply_git_probe_delta(&mut reg, state.epoch, delta);
+    inserted
 }
 
 pub(crate) fn opencode_spool_path() -> Option<PathBuf> {
@@ -2232,6 +2402,87 @@ fn prune_opencode_meta(mmap: &mut HashMap<String, crate::OpenCodeSessionMeta>, k
         .filter(|k| k != keep_sid)
         .collect();
     mmap.retain(|k, _| !drop_keys.contains(k));
+}
+
+fn format_provider_and_model(provider: Option<&str>, id: &str) -> Option<String> {
+    let clean_id = id.trim();
+    if clean_id.is_empty() {
+        return None;
+    }
+    let combined = match provider.map(str::trim).filter(|p| !p.is_empty()) {
+        Some(p)
+            if !clean_id
+                .to_ascii_lowercase()
+                .starts_with(&format!("{}/", p.to_ascii_lowercase())) =>
+        {
+            format!("{p}/{clean_id}")
+        }
+        _ => clean_id.to_string(),
+    };
+    sanitize_opencode_meta_text(&combined, 64)
+}
+
+fn normalize_model_value_inner(v: &Value, depth: u8) -> Option<String> {
+    if depth > 2 {
+        return None;
+    }
+    match v {
+        Value::String(s) => normalize_model_label_inner(s, depth + 1),
+        Value::Object(map) => {
+            let id = ["id", "modelID", "model", "name"]
+                .iter()
+                .find_map(|k| map.get(*k).and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?;
+            let provider = ["providerID", "provider"]
+                .iter()
+                .find_map(|k| map.get(*k).and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            format_provider_and_model(provider, id)
+        }
+        _ => None,
+    }
+}
+
+fn normalize_model_label_inner(raw: &str, depth: u8) -> Option<String> {
+    if depth > 2 {
+        return None;
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with('{') {
+        let parsed = serde_json::from_str::<Value>(trimmed).ok()?;
+        return normalize_model_value_inner(&parsed, depth + 1);
+    }
+    sanitize_opencode_meta_text(trimmed, 64)
+}
+
+pub(crate) fn normalize_model_value(v: &Value) -> Option<String> {
+    normalize_model_value_inner(v, 0)
+}
+
+pub(crate) fn normalize_model_label(raw: &str) -> Option<String> {
+    normalize_model_label_inner(raw, 0)
+}
+
+fn resolve_spool_activity_detail(v: &Value, tool: &str, keys: &[&str]) -> Option<String> {
+    let tool_lower = tool.trim().to_ascii_lowercase();
+    for key in keys {
+        let Some(raw) = v.get(*key).and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(cleaned) = sanitize_opencode_meta_text(raw, 140) else {
+            continue;
+        };
+        if cleaned.to_ascii_lowercase() == tool_lower {
+            continue;
+        }
+        return Some(cleaned);
+    }
+    None
 }
 
 fn push_opencode_activity(
@@ -2749,11 +3000,7 @@ fn drain_spool_file<R: Read + Seek>(
         if let Ok(mut mmap) = crate::opencode_meta_map().lock() {
             let entry = mmap.entry(sid.clone()).or_default();
             entry.last_touched_ms = meta_now_ms();
-            if let Some(m) = v
-                .get("model")
-                .and_then(Value::as_str)
-                .and_then(|s| sanitize_opencode_meta_text(s, 80))
-            {
+            if let Some(m) = v.get("model").and_then(normalize_model_value) {
                 entry.model_label = Some(m);
             }
             if let Some(p) = v
@@ -2774,10 +3021,11 @@ fn drain_spool_file<R: Read + Seek>(
                         .and_then(Value::as_str)
                         .filter(|s| !s.is_empty())
                     {
-                        let detail = v
-                            .get("detail")
-                            .and_then(Value::as_str)
-                            .and_then(|s| sanitize_opencode_meta_text(s, 140));
+                        let detail = resolve_spool_activity_detail(
+                            &v,
+                            tool,
+                            &["filePath", "command", "detail", "target", "toolTitle"],
+                        );
                         push_opencode_activity(entry, tool.to_string(), detail, "running", &obs);
                     }
                 }
@@ -2844,11 +3092,11 @@ fn drain_spool_file<R: Read + Seek>(
                         .and_then(Value::as_str)
                         .unwrap_or("completed");
                     let st = if status == "error" { "failed" } else { "ok" };
-                    let detail = v
-                        .get("filePath")
-                        .and_then(Value::as_str)
-                        .or_else(|| v.get("command").and_then(Value::as_str))
-                        .and_then(|s| sanitize_opencode_meta_text(s, 140));
+                    let detail = resolve_spool_activity_detail(
+                        &v,
+                        &tool,
+                        &["filePath", "command", "detail", "target", "toolTitle"],
+                    );
                     push_opencode_activity(entry, tool, detail, st, &obs);
                 }
                 _ => {}
@@ -3072,6 +3320,32 @@ pub(crate) fn ingest_opencode_spool_fast(
     inserted
 }
 
+pub(crate) fn ingest_opencode_dbs_with_homes(
+    journal: &Journal,
+    registry: &Arc<Mutex<MultiTailRegistry>>,
+    homes: &DiscoveredHomes,
+) -> usize {
+    if homes.opencode_dbs.is_empty() {
+        return 0;
+    }
+    let mut reg = registry.lock().unwrap();
+    let dbs = ingest_opencode_dbs(journal, &homes.opencode_dbs, &mut reg);
+    let inserted = dbs.events_inserted;
+    let entry = reg
+        .adapter_stats
+        .entry("opencode".to_string())
+        .or_insert_with(|| dbs.clone());
+    entry.files_discovered = dbs.files_discovered;
+    entry.files_processed = dbs.files_processed;
+    entry.events_parsed += dbs.events_parsed;
+    entry.events_inserted += dbs.events_inserted;
+    entry.events_duplicates += dbs.events_duplicates;
+    entry.errors += dbs.errors;
+    entry.sessions_seen = entry.sessions_seen.max(dbs.sessions_seen);
+    entry.finished_at = dbs.finished_at;
+    inserted
+}
+
 pub(crate) fn ingest_all_auto_with_homes(
     journal: &Journal,
     registry: &Arc<Mutex<MultiTailRegistry>>,
@@ -3283,12 +3557,8 @@ fn enrich_opencode_meta_from_spool(sid: &str, kind: &str, v: &Value, obs: &str) 
     let meta = mmap.entry(sid.to_string()).or_default();
     meta.last_touched_ms = meta_now_ms();
 
-    if let Some(m) = v
-        .get("model")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-    {
-        meta.model_label = Some(clip_clean_chars(m, 48));
+    if let Some(m) = v.get("model").and_then(normalize_model_value) {
+        meta.model_label = Some(m);
     }
     if let Some(p) = v
         .get("parentSessionId")
@@ -3605,7 +3875,11 @@ fn sync_opencode_db_meta(
         if let Ok(mut stmt) = conn.prepare(&sql) {
             let _ = stmt.query_row(rusqlite::params![raw_sid], |row| {
                 db_parent = row.get::<_, Option<String>>(0).ok().flatten();
-                db_model = row.get::<_, Option<String>>(1).ok().flatten();
+                db_model = row
+                    .get::<_, Option<String>>(1)
+                    .ok()
+                    .flatten()
+                    .and_then(|s| normalize_model_label(&s));
                 let t = row.get::<_, i64>(2).unwrap_or(0);
                 if t > 0 {
                     db_tokens = Some(t);
@@ -3666,8 +3940,17 @@ fn sync_opencode_db_meta(
                     } else if role == "assistant" && asst_msg_id.is_none() {
                         asst_msg_id = Some(mid);
                         if db_model.is_none() {
-                            if let Some(m) = mval.get("modelID").and_then(Value::as_str) {
-                                db_model = Some(m.to_string());
+                            if let Some(m) =
+                                mval.get("model").and_then(normalize_model_value).or_else(|| {
+                                    let id = mval.get("modelID").and_then(Value::as_str)?;
+                                    let prov = mval
+                                        .get("providerID")
+                                        .or_else(|| mval.get("provider"))
+                                        .and_then(Value::as_str);
+                                    format_provider_and_model(prov, id)
+                                })
+                            {
+                                db_model = Some(m);
                             }
                         }
                         if db_tokens.is_none() {
@@ -3745,9 +4028,7 @@ fn sync_opencode_db_meta(
             meta.parent_session_id = db_parent;
         }
         if meta.model_label.is_none() {
-            meta.model_label = db_model
-                .filter(|s| !s.trim().is_empty())
-                .map(|s| clip_clean_chars(&s, 48));
+            meta.model_label = db_model.as_deref().and_then(normalize_model_label);
         }
         if meta.context_tokens.is_none() || db_tokens.is_some() {
             if let Some(t) = db_tokens {
@@ -5748,5 +6029,115 @@ mod tests {
             crate::apply_opencode_meta_to_summary(&mut sum);
             assert_eq!(sum.sub_state, None, "{sid} summary sub_state");
         }
+    }
+
+    #[test]
+    fn git_timeout_backoff_scales_exponentially_and_resets_on_success() {
+        let mut backoffs: HashMap<String, GitBackoffState> = HashMap::new();
+        let t0 = std::time::Instant::now();
+        let key = "c:/repo/huge";
+        assert!(!should_skip_git_repo(&backoffs, key, t0));
+
+        assert_eq!(
+            record_git_failure(&mut backoffs, key, t0),
+            std::time::Duration::from_secs(30)
+        );
+        assert!(should_skip_git_repo(
+            &backoffs,
+            key,
+            t0 + std::time::Duration::from_secs(29)
+        ));
+        assert!(!should_skip_git_repo(
+            &backoffs,
+            key,
+            t0 + std::time::Duration::from_secs(30)
+        ));
+
+        let t1 = t0 + std::time::Duration::from_secs(30);
+        assert_eq!(
+            record_git_failure(&mut backoffs, key, t1),
+            std::time::Duration::from_secs(120)
+        );
+        assert!(should_skip_git_repo(
+            &backoffs,
+            key,
+            t1 + std::time::Duration::from_secs(119)
+        ));
+
+        let t2 = t1 + std::time::Duration::from_secs(120);
+        assert_eq!(
+            record_git_failure(&mut backoffs, key, t2),
+            std::time::Duration::from_secs(600)
+        );
+        assert_eq!(
+            record_git_failure(&mut backoffs, key, t2),
+            std::time::Duration::from_secs(600)
+        );
+
+        record_git_success(&mut backoffs, key);
+        assert!(!should_skip_git_repo(&backoffs, key, t2));
+    }
+
+    #[test]
+    fn normalize_model_label_parses_json_and_drops_malformed_json() {
+        assert_eq!(
+            normalize_model_label(r#"{"id":"hy4-flash-free","providerID":"opencode"}"#).as_deref(),
+            Some("opencode/hy4-flash-free")
+        );
+        assert_eq!(
+            normalize_model_label(r#"{"id":"hy4-flash-free"}"#).as_deref(),
+            Some("hy4-flash-free")
+        );
+        assert_eq!(
+            normalize_model_label(r#"{"id":"opencode/hy4-flash-free","providerID":"opencode"}"#)
+                .as_deref(),
+            Some("opencode/hy4-flash-free")
+        );
+        assert_eq!(normalize_model_label(r#"{"id":"hy4-flash-free","p"#), None);
+        assert_eq!(
+            normalize_model_label("anthropic/claude-sonnet-4").as_deref(),
+            Some("anthropic/claude-sonnet-4")
+        );
+        assert_eq!(
+            normalize_model_label("hy4-flash-free").as_deref(),
+            Some("hy4-flash-free")
+        );
+        assert_eq!(normalize_model_label(""), None);
+        assert_eq!(normalize_model_label("{}"), None);
+        assert_eq!(
+            normalize_model_value(&json!({"id": "hy4-flash-free", "providerID": "opencode"}))
+                .as_deref(),
+            Some("opencode/hy4-flash-free")
+        );
+    }
+
+    #[test]
+    fn resolve_spool_activity_detail_preserves_query_and_drops_bare_tool_echo() {
+        assert_eq!(
+            resolve_spool_activity_detail(
+                &json!({"tool": "websearch", "detail": "rust ReadDirectoryChangesW", "toolTitle": "websearch"}),
+                "websearch",
+                &["filePath", "command", "detail", "target", "toolTitle"],
+            )
+            .as_deref(),
+            Some("rust ReadDirectoryChangesW")
+        );
+        assert_eq!(
+            resolve_spool_activity_detail(
+                &json!({"tool": "websearch", "toolTitle": "websearch"}),
+                "websearch",
+                &["filePath", "command", "detail", "target", "toolTitle"],
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_spool_activity_detail(
+                &json!({"tool": "webfetch", "target": "https://example.com/docs"}),
+                "webfetch",
+                &["filePath", "command", "detail", "target", "toolTitle"],
+            )
+            .as_deref(),
+            Some("https://example.com/docs")
+        );
     }
 }

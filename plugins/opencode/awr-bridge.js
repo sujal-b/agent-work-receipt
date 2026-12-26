@@ -1,16 +1,30 @@
-import { appendFileSync, mkdirSync, renameSync, rmSync, statSync } from "node:fs"
+import { appendFile, mkdir, open, rename, stat, unlink } from "node:fs/promises"
 import { homedir } from "node:os"
 import { dirname, join } from "node:path"
 
 const boot = Date.now()
 let seq = 0
 let dirReadyFor = ""
+let lastSpoolPath = ""
 let spoolBytes = -1
+let lastStatAt = 0
+let writesSinceStat = 0
+let rotateBackoffUntil = 0
 let writeFailures = 0
+let flushChain = Promise.resolve()
+const pendingWrites = []
+let pendingBytes = 0
+let flushScheduled = false
 
 const MAX_META_ENTRIES = 512
 const MAX_CALL_NAMES = 1024
 const MAX_SPOOL_BYTES = 16 * 1024 * 1024
+const MAX_PENDING_LINES = 2048
+const MAX_PENDING_BYTES = 4 * 1024 * 1024
+const STAT_CHECK_WRITES = 64
+const STAT_CHECK_INTERVAL_MS = 5000
+const ROTATE_LOCK_STALE_MS = 30_000
+const ROTATE_BACKOFF_MS = 5000
 const REDACT_WHOLE_LIMIT = 64 * 1024
 const REDACT_EDGE = 8192
 
@@ -634,16 +648,53 @@ const extractText = (res) => {
   return ""
 }
 
-const modelLabel = (m) => {
-  if (!m) return null
-  if (typeof m === "string") return m || null
+const modelLabel = (m, depth = 0) => {
+  if (!m || depth > 2) return null
+  if (typeof m === "string") {
+    const trimmed = m.trim()
+    if (!trimmed) return null
+    if (trimmed.startsWith("{")) {
+      try {
+        return modelLabel(JSON.parse(trimmed), depth + 1)
+      } catch {
+        return null
+      }
+    }
+    return trimmed
+  }
   if (typeof m === "object") {
-    const id = typeof m.id === "string" ? m.id : ""
-    const prov = typeof m.providerID === "string" ? m.providerID : ""
-    if (prov && id) return `${prov}/${id}`
-    return id || null
+    const idRaw = [m.id, m.modelID, m.model, m.name].find(
+      (x) => typeof x === "string" && x.trim().length > 0,
+    )
+    if (!idRaw) return null
+    const id = idRaw.trim()
+    const provRaw = [m.providerID, m.provider].find(
+      (x) => typeof x === "string" && x.trim().length > 0,
+    )
+    const prov = provRaw ? provRaw.trim() : ""
+    if (prov && !id.toLowerCase().startsWith(prov.toLowerCase() + "/")) {
+      return `${prov}/${id}`
+    }
+    return id
   }
   return null
+}
+
+const extractToolDetail = (tool, args) => {
+  if (!args || typeof args !== "object") return null
+  const primary =
+    tool === "bash"
+      ? args.command || args.filePath || args.description
+      : args.filePath ||
+        args.command ||
+        args.query ||
+        args.url ||
+        args.pattern ||
+        args.description
+  if (primary == null) return null
+  const raw = safeText(primary).trim()
+  if (!raw || raw.toLowerCase() === String(tool || "").toLowerCase()) return null
+  return cut(redactSecrets(raw), 200)
 }
 
 const renewalSeed = (p) => ({
@@ -691,48 +742,182 @@ const safeText = (value) => {
   return String(value)
 }
 
-const writeLine = (obj) => {
+const sleepMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+const isBusyRenameErr = (err) => {
+  const code = err && typeof err === "object" ? err.code : ""
+  return code === "EBUSY" || code === "EPERM" || code === "EACCES"
+}
+
+const readSpoolSize = async (path) => {
   try {
-    const path = spoolPath()
-    const directory = dirname(path)
-    if (dirReadyFor !== directory) {
-      mkdirSync(directory, { recursive: true, mode: 0o700 })
-      dirReadyFor = directory
-      spoolBytes = -1
+    const info = await stat(path)
+    return info.size
+  } catch {
+    return 0
+  }
+}
+
+const tryRotateSpool = async (path, incomingBytes) => {
+  const now = Date.now()
+  if (now < rotateBackoffUntil) return false
+  const rotated = path + ".1"
+  const lockPath = path + ".rotlock"
+  let lockHandle = null
+  try {
+    lockHandle = await open(lockPath, "wx", 0o600)
+  } catch (err) {
+    if (err && typeof err === "object" && err.code === "EEXIST") {
+      try {
+        const info = await stat(lockPath)
+        if (Date.now() - info.mtimeMs > ROTATE_LOCK_STALE_MS) {
+          await unlink(lockPath).catch(() => {})
+        }
+      } catch {
+        // Lock disappeared concurrently.
+      }
+      spoolBytes = await readSpoolSize(path)
+      lastStatAt = Date.now()
+      writesSinceStat = 0
+      return false
     }
+    return false
+  }
+  try {
+    // Re-stat under lock so we never rotate a freshly created file rotated by another process.
+    const currentSize = await readSpoolSize(path)
+    spoolBytes = currentSize
+    lastStatAt = Date.now()
+    writesSinceStat = 0
+    if (currentSize <= 0 || currentSize + incomingBytes <= MAX_SPOOL_BYTES) {
+      return false
+    }
+    // Never unlink `rotated` unconditionally while another process may be reading it.
+    const delays = [0, 15, 30]
+    for (let attempt = 0; attempt < delays.length; attempt++) {
+      if (delays[attempt] > 0) await sleepMs(delays[attempt])
+      try {
+        await rename(path, rotated)
+        spoolBytes = 0
+        lastStatAt = Date.now()
+        writesSinceStat = 0
+        return true
+      } catch (err) {
+        if (err && typeof err === "object" && err.code === "ENOENT") {
+          spoolBytes = 0
+          lastStatAt = Date.now()
+          writesSinceStat = 0
+          return false
+        }
+        if (!isBusyRenameErr(err) || attempt === delays.length - 1) {
+          if (isBusyRenameErr(err)) rotateBackoffUntil = Date.now() + ROTATE_BACKOFF_MS
+          spoolBytes = await readSpoolSize(path)
+          lastStatAt = Date.now()
+          writesSinceStat = 0
+          return false
+        }
+      }
+    }
+    return false
+  } finally {
+    await lockHandle.close().catch(() => {})
+    await unlink(lockPath).catch(() => {})
+  }
+}
+
+const flushPendingWrites = async () => {
+  flushScheduled = false
+  while (pendingWrites.length > 0) {
+    const first = pendingWrites[0]
+    const batchPath = first.path
+    const batchDir = first.directory
+    let batchCount = 1
+    let batchBytes = first.bytes
+    let chunk = first.line
+    while (batchCount < pendingWrites.length && pendingWrites[batchCount].path === batchPath) {
+      const next = pendingWrites[batchCount]
+      chunk += next.line
+      batchBytes += next.bytes
+      batchCount += 1
+    }
+    pendingWrites.splice(0, batchCount)
+    pendingBytes = Math.max(0, pendingBytes - batchBytes)
+    try {
+      if (dirReadyFor !== batchDir) {
+        await mkdir(batchDir, { recursive: true, mode: 0o700 })
+        dirReadyFor = batchDir
+        spoolBytes = -1
+        lastStatAt = 0
+        writesSinceStat = 0
+      }
+      if (lastSpoolPath !== batchPath) {
+        lastSpoolPath = batchPath
+        spoolBytes = -1
+        lastStatAt = 0
+        writesSinceStat = 0
+        rotateBackoffUntil = 0
+      }
+      const now = Date.now()
+      if (
+        spoolBytes < 0 ||
+        writesSinceStat >= STAT_CHECK_WRITES ||
+        now - lastStatAt >= STAT_CHECK_INTERVAL_MS
+      ) {
+        spoolBytes = await readSpoolSize(batchPath)
+        lastStatAt = now
+        writesSinceStat = 0
+      }
+      if (spoolBytes > 0 && spoolBytes + batchBytes > MAX_SPOOL_BYTES) {
+        await tryRotateSpool(batchPath, batchBytes)
+      }
+      await appendFile(batchPath, chunk, { encoding: "utf8", mode: 0o600 })
+      spoolBytes += batchBytes
+      writesSinceStat += batchCount
+    } catch (err) {
+      spoolBytes = -1
+      lastStatAt = 0
+      writesSinceStat = 0
+      writeFailures += 1
+      if (writeFailures <= 3 || writeFailures % 1000 === 0) {
+        logError("spool write failed", err)
+      }
+    }
+  }
+}
+
+const writeLine = (obj, targetPathOverride) => {
+  try {
+    const path = targetPathOverride || spoolPath()
+    const directory = dirname(path)
     seq += 1
     const payload = redactDeep({ v: 1, boot, seq, at: Date.now(), ...obj })
     const line = safeJson(payload) + "\n"
     const bytes = Buffer.byteLength(line, "utf8")
-    if (spoolBytes < 0) {
-      try {
-        spoolBytes = statSync(path).size
-      } catch {
-        spoolBytes = 0
-      }
+    while (
+      pendingWrites.length > 0 &&
+      (pendingWrites.length >= MAX_PENDING_LINES || pendingBytes + bytes > MAX_PENDING_BYTES)
+    ) {
+      const dropped = pendingWrites.shift()
+      if (dropped) pendingBytes = Math.max(0, pendingBytes - dropped.bytes)
     }
-    if (spoolBytes > 0 && spoolBytes + bytes > MAX_SPOOL_BYTES) {
-      const rotated = path + ".1"
-      rmSync(rotated, { force: true })
-      try {
-        renameSync(path, rotated)
-      } catch {
-        // If another process rotated concurrently, append to the fresh file.
-      }
-      spoolBytes = 0
+    pendingWrites.push({ path, directory, line, bytes })
+    pendingBytes += bytes
+    if (!flushScheduled) {
+      flushScheduled = true
+      flushChain = flushChain.then(flushPendingWrites, flushPendingWrites)
     }
-    appendFileSync(path, line, { encoding: "utf8", mode: 0o600 })
-    spoolBytes += bytes
+    return flushChain
   } catch (err) {
     spoolBytes = -1
     writeFailures += 1
     if (writeFailures <= 3 || writeFailures % 1000 === 0) {
       logError("spool write failed", err)
     }
+    return Promise.resolve()
   }
 }
 
-const createBridge = (ctx = {}) => {
+const createBridge = (ctx = {}, fixedSpoolPath = spoolPath()) => {
   const meta = new Map()
   const callNames = new Map()
   const defaultCwd = locStr(ctx.location) || (typeof ctx.directory === "string" ? ctx.directory : "")
@@ -772,16 +957,19 @@ const createBridge = (ctx = {}) => {
   const emit = async (type, sid, extra) => {
     if (typeof sid !== "string" || sid.length === 0 || sid.length > 200) return
     const m = await ensure(sid)
-    writeLine({
-      type,
-      sessionID: sid,
-      parentID: m.parentID || null,
-      title: m.title || null,
-      cwd: m.cwd || "",
-      agent: m.agent || null,
-      model: m.model || null,
-      ...(extra || {}),
-    })
+    await writeLine(
+      {
+        type,
+        sessionID: sid,
+        parentID: m.parentID || null,
+        title: m.title || null,
+        cwd: m.cwd || "",
+        agent: m.agent || null,
+        model: m.model || null,
+        ...(extra || {}),
+      },
+      fixedSpoolPath,
+    )
   }
 
   const toolBefore = async (t) => {
@@ -797,6 +985,7 @@ const createBridge = (ctx = {}) => {
       command: args.command
         ? cut(redactSecrets(safeText(args.command)), 2000)
         : null,
+      detail: extractToolDetail(tool, args),
       toolTitle: cut(redactSecrets(safeText(args.description || args.filePath || tool)), 160),
     })
   }
@@ -823,6 +1012,7 @@ const createBridge = (ctx = {}) => {
       command: args.command
         ? cut(redactSecrets(safeText(args.command)), 2000)
         : null,
+      detail: extractToolDetail(tool, args),
       toolTitle: cut(redactSecrets(safeText(args.description || args.filePath || tool)), 160),
       output: ends(safeOut, 2000),
       outputTail: extractOutputTail(safeOut),
@@ -875,16 +1065,15 @@ const createBridge = (ctx = {}) => {
       if (d.id && d.name) setBounded(callNames, d.id, normalizeTool(d.name), MAX_CALL_NAMES)
     } else if (type === "session.tool.called") {
       const tool = callNames.get(d.id) || "tool"
-      const inp = d.input && typeof d.input === "object" ? d.input : {}
-      const rawDetail = inp.command || inp.cmd || inp.path || inp.filePath || inp.description || ""
+      const inp = normalizeArgs(d.input && typeof d.input === "object" ? d.input : {})
       const todos = tool === "todowrite" ? sanitizeTodos(inp.todos) : null
       await emit("activity", sid, {
         via: "tool.called",
         tool,
         callID: d.id || null,
-        filePath: inp.filePath || inp.file_path || inp.path || null,
-        command: tool === "bash" ? cut(redactSecrets(String(inp.command || inp.cmd || "")), 200) : null,
-        detail: cut(redactSecrets(String(rawDetail || "")), 200),
+        filePath: inp.filePath || null,
+        command: tool === "bash" && inp.command ? cut(redactSecrets(safeText(inp.command)), 200) : null,
+        detail: extractToolDetail(tool, inp),
         ...(todos ? { todos } : {}),
       })
     } else if (type === "session.tool.success" || type === "session.tool.failed") {
@@ -934,7 +1123,8 @@ export default {
   id: "awr-bridge",
   async setup(ctx) {
     try {
-      const bridge = createBridge(ctx || {})
+      const fixedSpoolPath = spoolPath()
+      const bridge = createBridge(ctx || {}, fixedSpoolPath)
       const controller = new AbortController()
       const cleanup = () => {
         try {
@@ -943,7 +1133,7 @@ export default {
           // Abort must never break host cleanup.
         }
       }
-      writeLine({ type: "boot" })
+      void writeLine({ type: "boot" }, fixedSpoolPath)
       let registered = 0
       try {
         await ctx?.tool?.hook?.("execute.before", bridge.toolBefore)
@@ -993,10 +1183,14 @@ export default {
 // Compatibility export for older OpenCode plugin loaders that invoke a named
 // plugin function returning hook handlers instead of calling setup().
 export const AwrBridgePlugin = async (ctx = {}) => {
-  const bridge = createBridge({
-    location: ctx.location || ctx.directory || ctx.worktree,
-    session: ctx.session,
-  })
+  const fixedSpoolPath = spoolPath()
+  const bridge = createBridge(
+    {
+      location: ctx.location || ctx.directory || ctx.worktree,
+      session: ctx.session,
+    },
+    fixedSpoolPath,
+  )
   return {
     "chat.message": async (input) => {
       const sid = input?.sessionID
