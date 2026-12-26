@@ -1611,6 +1611,12 @@ void test("real Windows PowerShell executes production registry, process, window
       }).trim(),
       "FALSE",
     );
+    assert.equal(
+      guardPowerShell(GUARD_CONSTANTS.POWER_SHELL_SCRIPTS["postClose"]!, {
+        AWR_SMOKE_HWND: "10289500",
+      }).trim(),
+      "CLOSE_SENT",
+    );
   } finally {
     realPowerShell(
       `$ErrorActionPreference = 'Stop'; Remove-Item -LiteralPath $env:AWR_SMOKE_PROBE_KEY -Recurse -Force -ErrorAction SilentlyContinue`,
