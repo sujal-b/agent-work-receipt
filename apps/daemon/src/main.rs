@@ -150,6 +150,14 @@ pub(crate) fn opencode_meta_map() -> &'static Mutex<HashMap<String, OpenCodeSess
     OPENCODE_META.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+#[cfg(test)]
+pub(crate) fn lock_opencode_meta_tests() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
 pub(crate) fn redact_secrets_str(input: &str) -> String {
     if input.is_empty() {
         return String::new();
@@ -420,101 +428,124 @@ pub(crate) fn redact_secrets_str(input: &str) -> String {
     out
 }
 
+fn apply_opencode_meta_to_summary_from(s: &mut SessionSummaryDto, m: &OpenCodeSessionMeta) {
+    let is_finished = s.lifecycle == "finished_reported";
+    if m.model_label.is_some() {
+        s.model_label = m.model_label.clone();
+    }
+    if m.waiting_kind.is_some() {
+        s.waiting_kind = m.waiting_kind.clone();
+    }
+    if m.waiting_detail.is_some() {
+        s.waiting_detail = m.waiting_detail.clone();
+    }
+    if !is_finished {
+        if let Some(ss) = m
+            .sub_state
+            .as_deref()
+            .filter(|ss| matches!(*ss, "retrying" | "compacting"))
+        {
+            s.sub_state = Some(ss.to_string());
+        }
+    }
+    if m.parent_session_id.is_some() {
+        s.parent_session_id = m.parent_session_id.clone();
+    }
+    if m.latest_prompt.is_some() {
+        s.latest_prompt = m.latest_prompt.clone();
+    }
+    if !is_finished {
+        if m.current_action_label.is_some() {
+            s.current_action_label = m.current_action_label.clone();
+        }
+        if m.current_action_detail.is_some() {
+            s.current_action_detail = m.current_action_detail.clone();
+        }
+    }
+    if m.turn_started_at.is_some() {
+        s.turn_started_at = m.turn_started_at.clone();
+    }
+    if m.context_tokens.is_some() {
+        s.context_tokens = m.context_tokens;
+    }
+    if let Some(todos) = &m.todos {
+        if !todos.is_empty() {
+            let done = todos.iter().filter(|t| t.status == "completed").count();
+            s.todo_done = Some(done);
+            s.todo_total = Some(todos.len());
+        } else {
+            s.todo_done = None;
+            s.todo_total = None;
+        }
+    }
+}
+
 fn apply_opencode_meta_to_summary(s: &mut SessionSummaryDto) {
     if let Ok(map) = opencode_meta_map().lock() {
         if let Some(m) = map.get(&s.session_id) {
-            if m.model_label.is_some() {
-                s.model_label = m.model_label.clone();
-            }
-            if m.waiting_kind.is_some() {
-                s.waiting_kind = m.waiting_kind.clone();
-            }
-            if m.waiting_detail.is_some() {
-                s.waiting_detail = m.waiting_detail.clone();
-            }
-            if m.sub_state.is_some() {
-                s.sub_state = m.sub_state.clone();
-            }
-            if m.parent_session_id.is_some() {
-                s.parent_session_id = m.parent_session_id.clone();
-            }
-            if m.latest_prompt.is_some() {
-                s.latest_prompt = m.latest_prompt.clone();
-            }
-            if m.current_action_label.is_some() {
-                s.current_action_label = m.current_action_label.clone();
-            }
-            if m.current_action_detail.is_some() {
-                s.current_action_detail = m.current_action_detail.clone();
-            }
-            if m.turn_started_at.is_some() {
-                s.turn_started_at = m.turn_started_at.clone();
-            }
-            if m.context_tokens.is_some() {
-                s.context_tokens = m.context_tokens;
-            }
-            if let Some(todos) = &m.todos {
-                if !todos.is_empty() {
-                    let done = todos.iter().filter(|t| t.status == "completed").count();
-                    s.todo_done = Some(done);
-                    s.todo_total = Some(todos.len());
-                } else {
-                    s.todo_done = None;
-                    s.todo_total = None;
-                }
-            }
+            apply_opencode_meta_to_summary_from(s, m);
         }
+    }
+}
+
+fn apply_opencode_meta_to_receipt_from(d: &mut ReceiptDto, m: &OpenCodeSessionMeta) {
+    let is_finished = d.lifecycle == "finished_reported";
+    if m.model_label.is_some() {
+        d.model_label = m.model_label.clone();
+    }
+    if m.waiting_kind.is_some() {
+        d.waiting_kind = m.waiting_kind.clone();
+    }
+    if m.waiting_detail.is_some() {
+        d.waiting_detail = m.waiting_detail.clone();
+    }
+    if !is_finished {
+        if let Some(ss) = m
+            .sub_state
+            .as_deref()
+            .filter(|ss| matches!(*ss, "retrying" | "compacting"))
+        {
+            d.sub_state = Some(ss.to_string());
+        }
+    }
+    if m.parent_session_id.is_some() {
+        d.parent_session_id = m.parent_session_id.clone();
+    }
+    if m.latest_prompt.is_some() {
+        d.latest_prompt = m.latest_prompt.clone();
+    }
+    if !is_finished {
+        if m.current_action_label.is_some() {
+            d.current_action_label = m.current_action_label.clone();
+        }
+        if m.current_action_detail.is_some() {
+            d.current_action_detail = m.current_action_detail.clone();
+        }
+        if m.live_output_tail.is_some() {
+            d.live_output_tail = m.live_output_tail.clone();
+        }
+    }
+    if m.todos.is_some() {
+        d.todos = m.todos.clone();
+    }
+    if m.context_tokens.is_some() {
+        d.context_tokens = m.context_tokens;
+    }
+    if m.agent_says.is_some() {
+        d.agent_says = m.agent_says.clone();
+    }
+    if m.turn_started_at.is_some() {
+        d.turn_started_at = m.turn_started_at.clone();
+    }
+    if !m.recent_activities.is_empty() {
+        d.recent_activities = Some(m.recent_activities.clone());
     }
 }
 
 fn apply_opencode_meta_to_receipt(d: &mut ReceiptDto) {
     if let Ok(map) = opencode_meta_map().lock() {
         if let Some(m) = map.get(&d.session_id) {
-            if m.model_label.is_some() {
-                d.model_label = m.model_label.clone();
-            }
-            if m.waiting_kind.is_some() {
-                d.waiting_kind = m.waiting_kind.clone();
-            }
-            if m.waiting_detail.is_some() {
-                d.waiting_detail = m.waiting_detail.clone();
-            }
-            if m.failure_summary.is_some() {
-                d.failure_summary = m.failure_summary.clone();
-            }
-            if m.sub_state.is_some() {
-                d.sub_state = m.sub_state.clone();
-            }
-            if m.parent_session_id.is_some() {
-                d.parent_session_id = m.parent_session_id.clone();
-            }
-            if m.latest_prompt.is_some() {
-                d.latest_prompt = m.latest_prompt.clone();
-            }
-            if m.current_action_label.is_some() {
-                d.current_action_label = m.current_action_label.clone();
-            }
-            if m.current_action_detail.is_some() {
-                d.current_action_detail = m.current_action_detail.clone();
-            }
-            if m.live_output_tail.is_some() {
-                d.live_output_tail = m.live_output_tail.clone();
-            }
-            if m.todos.is_some() {
-                d.todos = m.todos.clone();
-            }
-            if m.context_tokens.is_some() {
-                d.context_tokens = m.context_tokens;
-            }
-            if m.agent_says.is_some() {
-                d.agent_says = m.agent_says.clone();
-            }
-            if m.turn_started_at.is_some() {
-                d.turn_started_at = m.turn_started_at.clone();
-            }
-            if !m.recent_activities.is_empty() {
-                d.recent_activities = Some(m.recent_activities.clone());
-            }
+            apply_opencode_meta_to_receipt_from(d, m);
         }
     }
 }
@@ -4550,6 +4581,7 @@ mod tests {
 
     #[test]
     fn journal_is_cold_empty_requires_zero_events_and_no_clear_marker() {
+        let _meta_guard = lock_opencode_meta_tests();
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -4732,5 +4764,203 @@ mod tests {
         let san = sanitize_envelope(&ev);
         assert_eq!(san.redaction_state, "redacted");
         assert!(verify_payload_hash(&san));
+    }
+
+    #[test]
+    fn h6_apply_opencode_meta_guards_finished_receipts_and_summaries() {
+        let mk_summary = |sid: &str, lifecycle: &str, sub_state: Option<&str>| SessionSummaryDto {
+            session_id: sid.to_string(),
+            lifecycle: lifecycle.to_string(),
+            lifecycle_certainty: "reported".to_string(),
+            title: None,
+            workspace_label_hash: None,
+            started_at: None,
+            last_observed_at: None,
+            finished_at: None,
+            health: "healthy".to_string(),
+            association_confidence: "exact".to_string(),
+            source_adapter_id: None,
+            git_branch: None,
+            diff_added: None,
+            diff_deleted: None,
+            diff_files: None,
+            model_label: None,
+            waiting_kind: None,
+            waiting_detail: None,
+            sub_state: sub_state.map(str::to_string),
+            parent_session_id: None,
+            latest_prompt: None,
+            current_action_label: None,
+            current_action_detail: None,
+            turn_started_at: None,
+            context_tokens: None,
+            todo_done: None,
+            todo_total: None,
+        };
+        let mk_receipt = |sid: &str,
+                          lifecycle: &str,
+                          sub_state: Option<&str>,
+                          failure_summary: Option<&str>| ReceiptDto {
+            session_id: sid.to_string(),
+            revision: 1,
+            lifecycle: lifecycle.to_string(),
+            lifecycle_certainty: "reported".to_string(),
+            workspace_label_hash: None,
+            changed_paths: Vec::new(),
+            checks: Vec::new(),
+            unknowns: Vec::new(),
+            last_observed_at: None,
+            health: "healthy".to_string(),
+            rules_applied: Vec::new(),
+            git_branch: None,
+            diff_stat: None,
+            model_label: None,
+            waiting_kind: None,
+            waiting_detail: None,
+            failure_summary: failure_summary.map(str::to_string),
+            sub_state: sub_state.map(str::to_string),
+            parent_session_id: None,
+            recent_activities: None,
+            latest_prompt: None,
+            current_action_label: None,
+            current_action_detail: None,
+            live_output_tail: None,
+            todos: None,
+            context_tokens: None,
+            agent_says: None,
+            turn_started_at: None,
+        };
+
+        let stale_failed_meta = OpenCodeSessionMeta {
+            failure_summary: Some("stale boom".to_string()),
+            sub_state: Some("failed".to_string()),
+            live_output_tail: Some(vec!["running...".to_string()]),
+            current_action_label: Some("Running".to_string()),
+            current_action_detail: Some("cargo test".to_string()),
+            agent_says: Some("Done summary.".to_string()),
+            ..Default::default()
+        };
+
+        // Clean finished_reported: suppress all stale fields, keep agent_says.
+        let mut s_clean = mk_summary("ses_h6_guard_clean", "finished_reported", None);
+        apply_opencode_meta_to_summary_from(&mut s_clean, &stale_failed_meta);
+        assert_eq!(s_clean.sub_state, None);
+        assert_eq!(s_clean.current_action_label, None);
+        assert_eq!(s_clean.current_action_detail, None);
+
+        let mut d_clean = mk_receipt("ses_h6_guard_clean", "finished_reported", None, None);
+        apply_opencode_meta_to_receipt_from(&mut d_clean, &stale_failed_meta);
+        assert_eq!(d_clean.sub_state, None);
+        assert_eq!(d_clean.failure_summary, None);
+        assert_eq!(d_clean.live_output_tail, None);
+        assert_eq!(d_clean.current_action_label, None);
+        assert_eq!(d_clean.current_action_detail, None);
+        assert_eq!(d_clean.agent_says.as_deref(), Some("Done summary."));
+
+        // Interrupted finished_reported: keep interrupted, suppress failure_summary & live fields.
+        let mut s_int = mk_summary(
+            "ses_h6_guard_interrupted",
+            "finished_reported",
+            Some("interrupted"),
+        );
+        apply_opencode_meta_to_summary_from(&mut s_int, &stale_failed_meta);
+        assert_eq!(s_int.sub_state.as_deref(), Some("interrupted"));
+        assert_eq!(s_int.current_action_label, None);
+
+        let mut d_int = mk_receipt(
+            "ses_h6_guard_interrupted",
+            "finished_reported",
+            Some("interrupted"),
+            None,
+        );
+        apply_opencode_meta_to_receipt_from(&mut d_int, &stale_failed_meta);
+        assert_eq!(d_int.sub_state.as_deref(), Some("interrupted"));
+        assert_eq!(d_int.failure_summary, None);
+        assert_eq!(d_int.live_output_tail, None);
+        assert_eq!(d_int.current_action_label, None);
+
+        // Failed finished_reported with persisted summary: keep persisted summary, suppress live fields.
+        let mut d_fail_p = mk_receipt(
+            "ses_h6_guard_failed_persisted",
+            "finished_reported",
+            Some("failed"),
+            Some("persisted err"),
+        );
+        apply_opencode_meta_to_receipt_from(&mut d_fail_p, &stale_failed_meta);
+        assert_eq!(d_fail_p.sub_state.as_deref(), Some("failed"));
+        assert_eq!(d_fail_p.failure_summary.as_deref(), Some("persisted err"));
+        assert_eq!(d_fail_p.live_output_tail, None);
+        assert_eq!(d_fail_p.current_action_label, None);
+
+        // Failed finished_reported without persisted summary: must NOT fall back to stale meta.
+        let mut d_fail_f = mk_receipt(
+            "ses_h6_guard_failed_fallback",
+            "finished_reported",
+            Some("failed"),
+            None,
+        );
+        apply_opencode_meta_to_receipt_from(&mut d_fail_f, &stale_failed_meta);
+        assert_eq!(d_fail_f.sub_state.as_deref(), Some("failed"));
+        assert_eq!(d_fail_f.failure_summary, None);
+        assert_eq!(d_fail_f.live_output_tail, None);
+
+        // Active: live action/tail overlaid, but terminal failed/interrupted sub_state & failure_summary blocked.
+        let mut s_act = mk_summary("ses_h6_guard_active", "active", None);
+        apply_opencode_meta_to_summary_from(&mut s_act, &stale_failed_meta);
+        assert_eq!(s_act.sub_state, None);
+        assert_eq!(s_act.current_action_label.as_deref(), Some("Running"));
+        assert_eq!(s_act.current_action_detail.as_deref(), Some("cargo test"));
+
+        let mut d_act = mk_receipt("ses_h6_guard_active", "active", None, None);
+        apply_opencode_meta_to_receipt_from(&mut d_act, &stale_failed_meta);
+        assert_eq!(d_act.sub_state, None);
+        assert_eq!(d_act.failure_summary, None);
+        assert_eq!(d_act.current_action_label.as_deref(), Some("Running"));
+        assert_eq!(d_act.current_action_detail.as_deref(), Some("cargo test"));
+        assert_eq!(d_act.live_output_tail, Some(vec!["running...".to_string()]));
+
+        // Waiting: terminal failed sub_state & failure_summary blocked too.
+        let mut s_wait = mk_summary("ses_h6_guard_active", "waiting_reported", None);
+        apply_opencode_meta_to_summary_from(&mut s_wait, &stale_failed_meta);
+        assert_eq!(s_wait.sub_state, None);
+
+        let mut d_wait = mk_receipt("ses_h6_guard_active", "waiting_reported", None, None);
+        apply_opencode_meta_to_receipt_from(&mut d_wait, &stale_failed_meta);
+        assert_eq!(d_wait.sub_state, None);
+        assert_eq!(d_wait.failure_summary, None);
+
+        // Active with interrupted meta: blocked; retrying & compacting: still overlaid.
+        let int_meta = OpenCodeSessionMeta {
+            sub_state: Some("interrupted".to_string()),
+            ..Default::default()
+        };
+        let retry_meta = OpenCodeSessionMeta {
+            sub_state: Some("retrying".to_string()),
+            ..Default::default()
+        };
+        let compact_meta = OpenCodeSessionMeta {
+            sub_state: Some("compacting".to_string()),
+            ..Default::default()
+        };
+        let mut s_ia = mk_summary("ses_h6_guard_int_active", "active", None);
+        apply_opencode_meta_to_summary_from(&mut s_ia, &int_meta);
+        assert_eq!(s_ia.sub_state, None);
+        let mut d_ia = mk_receipt("ses_h6_guard_int_active", "active", None, None);
+        apply_opencode_meta_to_receipt_from(&mut d_ia, &int_meta);
+        assert_eq!(d_ia.sub_state, None);
+
+        let mut s_r = mk_summary("ses_h6_guard_retrying", "active", None);
+        apply_opencode_meta_to_summary_from(&mut s_r, &retry_meta);
+        assert_eq!(s_r.sub_state.as_deref(), Some("retrying"));
+        let mut d_r = mk_receipt("ses_h6_guard_retrying", "active", None, None);
+        apply_opencode_meta_to_receipt_from(&mut d_r, &retry_meta);
+        assert_eq!(d_r.sub_state.as_deref(), Some("retrying"));
+
+        let mut s_c = mk_summary("ses_h6_guard_compacting", "active", None);
+        apply_opencode_meta_to_summary_from(&mut s_c, &compact_meta);
+        assert_eq!(s_c.sub_state.as_deref(), Some("compacting"));
+        let mut d_c = mk_receipt("ses_h6_guard_compacting", "active", None, None);
+        apply_opencode_meta_to_receipt_from(&mut d_c, &compact_meta);
+        assert_eq!(d_c.sub_state.as_deref(), Some("compacting"));
     }
 }

@@ -14,6 +14,390 @@ const MAX_SPOOL_BYTES = 16 * 1024 * 1024
 const REDACT_WHOLE_LIMIT = 64 * 1024
 const REDACT_EDGE = 8192
 
+const SAFE_TOKEN_COUNTER_KEYS = new Set([
+  "tokencount",
+  "tokenlimit",
+  "tokenbudget",
+  "inputtoken",
+  "inputtokens",
+  "outputtoken",
+  "outputtokens",
+  "totaltoken",
+  "totaltokens",
+  "prompttoken",
+  "prompttokens",
+  "completiontoken",
+  "completiontokens",
+  "contexttoken",
+  "contexttokens",
+  "maxtoken",
+  "maxtokens",
+  "cachedtoken",
+  "cachedtokens",
+  "reasoningtoken",
+  "reasoningtokens",
+])
+
+const SENSITIVE_KEY_WORDS = new Set([
+  "token",
+  "tokens",
+  "secret",
+  "secrets",
+  "password",
+  "passwords",
+  "passwd",
+  "pwd",
+  "passphrase",
+  "passphrases",
+  "credential",
+  "credentials",
+  "cookie",
+  "cookies",
+  "authorization",
+  "auth",
+])
+
+const SENSITIVE_KEY_PREFIXES = new Set([
+  "api",
+  "access",
+  "private",
+  "secret",
+  "signing",
+  "client",
+])
+
+const CONCAT_SENSITIVE_KEY_RE =
+  /^(?:[a-z0-9]{0,24})?(?:api|access|private|secret|signing|client|auth|refresh|session|bearer|id)(?:key|secret|token|header|cookie)$/
+
+const TOKEN_SUFFIX_KEY_RE = /^(?:[a-z0-9]{0,24})?tokens?$/
+
+const splitKeyWords = (key) => {
+  const raw = String(key)
+  const words = []
+  let cur = ""
+  let prevWasLower = false
+  for (let i = 0; i < raw.length; i++) {
+    const c = raw.charCodeAt(i)
+    if ((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)) {
+      const isUpper = c >= 65 && c <= 90
+      const isLower = c >= 97 && c <= 122
+      if (isUpper && prevWasLower && cur.length > 0) {
+        words.push(cur.toLowerCase())
+        cur = ""
+      }
+      cur += raw[i]
+      prevWasLower = isLower
+    } else {
+      if (cur.length > 0) {
+        words.push(cur.toLowerCase())
+        cur = ""
+      }
+      prevWasLower = false
+    }
+  }
+  if (cur.length > 0) words.push(cur.toLowerCase())
+  return words
+}
+
+// Classifies a key as "counter" (numeric token telemetry), "token" (ambiguous
+// bare token/tokens), "sensitive", or "safe" without substring matches.
+const classifyKey = (key) => {
+  const words = splitKeyWords(key)
+  if (words.length === 0) return "safe"
+  const norm = words.join("")
+  if (SAFE_TOKEN_COUNTER_KEYS.has(norm)) return "counter"
+  if (norm === "token" || norm === "tokens") return "token"
+  if (CONCAT_SENSITIVE_KEY_RE.test(norm)) return "sensitive"
+  if (TOKEN_SUFFIX_KEY_RE.test(norm)) return "token"
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i]
+    if (SENSITIVE_KEY_WORDS.has(w)) return "sensitive"
+    if (
+      SENSITIVE_KEY_PREFIXES.has(w) &&
+      i + 1 < words.length &&
+      (words[i + 1] === "key" || words[i + 1] === "secret" || words[i + 1] === "token")
+    ) {
+      return "sensitive"
+    }
+  }
+  return "safe"
+}
+
+const isFiniteNumber = (v) => typeof v === "number" && Number.isFinite(v)
+
+const isNumericString = (v) => typeof v === "string" && /^\d{1,32}(?:\.\d+)?$/.test(v)
+
+const isNumericUsage = (v, depth = 0, allowNumericString = false) => {
+  if (isFiniteNumber(v)) return true
+  if (allowNumericString && isNumericString(v)) return true
+  if (depth > 2 || v === null || typeof v !== "object" || Array.isArray(v)) return false
+  if (Object.prototype.toString.call(v) !== "[object Object]") return false
+  let keys
+  try {
+    keys = Object.keys(v)
+  } catch {
+    return false
+  }
+  if (keys.length > 64) return false
+  for (const k of keys) {
+    try {
+      const desc = Object.getOwnPropertyDescriptor(v, k)
+      if (!desc || !("value" in desc)) return false
+      if (!isNumericUsage(desc.value, depth + 1, allowNumericString)) return false
+    } catch {
+      return false
+    }
+  }
+  return true
+}
+
+const isKeyCharCode = (c) =>
+  (c >= 48 && c <= 57) ||
+  (c >= 65 && c <= 90) ||
+  (c >= 97 && c <= 122) ||
+  c === 95 ||
+  c === 45 ||
+  c === 46
+
+const isWhitespaceCode = (c) => c === 32 || c === 9 || c === 10 || c === 13 || c === 12
+
+const isValueTerminatorCode = (c) =>
+  c <= 32 || c === 44 || c === 125 || c === 93 || c === 59 || c === 38 || c === 124
+
+const quoteEscapeConfig = (backslashesBeforeOpen) => {
+  if (backslashesBeforeOpen <= 0) return { unit: 2, need: 0 }
+  if (backslashesBeforeOpen === 1) return { unit: 4, need: 1 }
+  if (backslashesBeforeOpen === 2) return { unit: 4, need: 2 }
+  if (backslashesBeforeOpen === 3) return { unit: 8, need: 3 }
+  return { unit: 2, need: backslashesBeforeOpen % 2 }
+}
+
+// Finds the closing quote for 0/1/2 levels of JSON quote escaping by counting
+// the backslash run before each candidate quote. Content may be any length or
+// unterminated (returns len).
+const findQuotedClose = (s, contentStart, quoteCode, backslashesBeforeOpen, len, budget) => {
+  const cfg = quoteEscapeConfig(backslashesBeforeOpen)
+  let k = contentStart
+  while (k < len) {
+    if (budget) {
+      budget.left -= 1
+      if (budget.left < 0) return -1
+    }
+    if (s.charCodeAt(k) === quoteCode) {
+      let run = 0
+      let p = k - 1
+      while (p >= contentStart && s.charCodeAt(p) === 92) {
+        run += 1
+        p -= 1
+      }
+      if (run % cfg.unit === cfg.need) return k
+    }
+    k += 1
+  }
+  return len
+}
+
+// Returns the index after a balanced {...}/[...] container, or -1 when it is
+// unterminated or the shared step budget is exhausted so callers can fall back
+// to bounded unquoted scanning. The budget guarantees O(n) worst-case work.
+const findContainerEnd = (s, start, len, budget) => {
+  const stack = []
+  let k = start
+  while (k < len) {
+    if (budget) {
+      budget.left -= 1
+      if (budget.left < 0) return -1
+    }
+    const c = s.charCodeAt(k)
+    if (c === 34 || c === 39) {
+      let b = 0
+      let p = k - 1
+      while (p >= start && s.charCodeAt(p) === 92) {
+        b += 1
+        p -= 1
+      }
+      const close = findQuotedClose(s, k + 1, c, b, len, budget)
+      if (close < 0 || close >= len) return -1
+      k = close + 1
+      continue
+    }
+    if (c === 123) stack.push(125)
+    else if (c === 91) stack.push(93)
+    else if (c === 125 || c === 93) {
+      if (stack.length > 0 && stack[stack.length - 1] === c) {
+        stack.pop()
+        if (stack.length === 0) return k + 1
+      }
+    }
+    k += 1
+  }
+  return -1
+}
+
+const redactStructuredText = (s) => {
+  const len = s.length
+  if (len < 4) return s
+  if (s.indexOf(":") < 0 && s.indexOf("=") < 0) return s
+  const edits = []
+  const budget = { left: len * 2 }
+  let i = 0
+  while (i < len) {
+    const c = s.charCodeAt(i)
+    if (c !== 58 && c !== 61) {
+      i += 1
+      continue
+    }
+    let j = i - 1
+    while (j >= 0 && isWhitespaceCode(s.charCodeAt(j))) j -= 1
+    if (j < 0) {
+      i += 1
+      continue
+    }
+    let keyStart = -1
+    let keyEnd = -1
+    const endCh = s.charCodeAt(j)
+    if (endCh === 34 || endCh === 39) {
+      const min = Math.max(0, j - 256)
+      let k = j - 1
+      let found = -1
+      while (k >= min) {
+        const ck = s.charCodeAt(k)
+        if (ck === endCh) {
+          found = k
+          break
+        }
+        if (ck === 10 || ck === 13) break
+        k -= 1
+      }
+      if (found < 0) {
+        i += 1
+        continue
+      }
+      keyStart = found + 1
+      keyEnd = j
+    } else if (isKeyCharCode(endCh)) {
+      const min = Math.max(0, j - 256)
+      let k = j
+      while (k >= min && isKeyCharCode(s.charCodeAt(k))) k -= 1
+      keyStart = k + 1
+      keyEnd = j + 1
+    } else {
+      i += 1
+      continue
+    }
+    if (keyEnd - keyStart <= 0 || keyEnd - keyStart > 256) {
+      i += 1
+      continue
+    }
+    const keyText = s.slice(keyStart, keyEnd)
+    const cls = classifyKey(keyText)
+    if (cls === "safe" || cls === "counter") {
+      i += 1
+      continue
+    }
+    let vStart = i + 1
+    while (vStart < len && isWhitespaceCode(s.charCodeAt(vStart))) vStart += 1
+    if (vStart >= len) {
+      i += 1
+      continue
+    }
+    let b = 0
+    while (vStart + b < len && s.charCodeAt(vStart + b) === 92) b += 1
+    const afterB = vStart + b
+    const qCode = afterB < len ? s.charCodeAt(afterB) : 0
+    if (qCode === 34 || qCode === 39) {
+      const contentStart = afterB + 1
+      const close = findQuotedClose(s, contentStart, qCode, b, len)
+      const contentEnd = close >= len ? len : Math.max(contentStart, close - b)
+      if (contentEnd > contentStart) {
+        edits.push({ start: contentStart, end: contentEnd, text: "[REDACTED]" })
+      }
+      i = close >= len ? len : close + 1
+      continue
+    }
+    const vFirst = s.charCodeAt(vStart)
+    if (vFirst === 91 && s.startsWith("[REDACTED]", vStart)) {
+      const markerEnd = vStart + 10
+      if (markerEnd >= len || isValueTerminatorCode(s.charCodeAt(markerEnd))) {
+        i = markerEnd
+        continue
+      }
+    }
+    if (vFirst === 123 || vFirst === 91) {
+      const containerEnd = findContainerEnd(s, vStart, len, budget)
+      if (containerEnd > vStart) {
+        if (cls === "token") {
+          try {
+            const parsed = JSON.parse(s.slice(vStart, containerEnd))
+            if (isNumericUsage(parsed, 0, false)) {
+              i = containerEnd
+              continue
+            }
+          } catch {
+            // Fall through to redaction for non-JSON containers.
+          }
+        }
+        edits.push({ start: vStart, end: containerEnd, text: "[REDACTED]" })
+        i = containerEnd
+        continue
+      }
+      // Unterminated container or exhausted scan budget: redact the remainder
+      // so nested content under a sensitive key cannot leak.
+      edits.push({ start: vStart, end: len, text: "[REDACTED]" })
+      i = len
+      continue
+    }
+    const isCookieHeader = cls === "sensitive" && splitKeyWords(keyText).join("") === "cookie"
+    let vEnd = vStart
+    if (isCookieHeader) {
+      while (vEnd < len) {
+        const vc = s.charCodeAt(vEnd)
+        if (vc === 10 || vc === 13) break
+        vEnd += 1
+      }
+      while (vEnd > vStart && isWhitespaceCode(s.charCodeAt(vEnd - 1))) vEnd -= 1
+    } else {
+      while (vEnd < len && !isValueTerminatorCode(s.charCodeAt(vEnd))) vEnd += 1
+    }
+    if (vEnd > vStart) {
+      const rawValue = s.slice(vStart, vEnd)
+      if (!isCookieHeader) {
+        if (rawValue === "null" || rawValue === "true" || rawValue === "false") {
+          i = vEnd
+          continue
+        }
+        if (cls === "token" && isNumericString(rawValue)) {
+          i = vEnd
+          continue
+        }
+      }
+      const lowerValue = rawValue.toLowerCase()
+      const isAuthScheme = lowerValue === "bearer" || lowerValue === "basic" || lowerValue === "token"
+      if (isAuthScheme && cls !== "counter" && !isCookieHeader) {
+        let next = vEnd
+        while (next < len && (s.charCodeAt(next) === 32 || s.charCodeAt(next) === 9)) next += 1
+        let credEnd = next
+        while (credEnd < len && !isValueTerminatorCode(s.charCodeAt(credEnd))) credEnd += 1
+        if (credEnd > next) vEnd = credEnd
+      }
+      edits.push({ start: vStart, end: vEnd, text: "[REDACTED]" })
+      i = vEnd
+      continue
+    }
+    i += 1
+  }
+  if (edits.length === 0) return s
+  let out = ""
+  let last = 0
+  for (const edit of edits) {
+    if (edit.start < last) continue
+    out += s.slice(last, edit.start) + edit.text
+    last = edit.end
+  }
+  out += s.slice(last)
+  return out
+}
+
 const EVENTS_V2 = [
   "session.created",
   "session.forked",
@@ -69,6 +453,17 @@ const logError = (message, err) => {
   }
 }
 
+const redactKeyValueFallback = (match, key, sep, value) => {
+  const cls = classifyKey(key)
+  if (cls === "safe" || cls === "counter") return match
+  const quoted = value.charCodeAt(0) === 34 || value.charCodeAt(0) === 39
+  if (!quoted) {
+    if (value === "null" || value === "true" || value === "false") return match
+    if (cls === "token" && isNumericString(value)) return match
+  }
+  return key + sep + (quoted ? '"[REDACTED]"' : "[REDACTED]")
+}
+
 const redactBounded = (s) =>
   s
     .replace(
@@ -94,16 +489,12 @@ const redactBounded = (s) =>
       "$1[REDACTED]",
     )
     .replace(
-      /((?:\\?["'])[A-Za-z0-9_.-]{0,40}(?:apiKey|api_key|token|secret|password|passwd|authHeader|authorization)(?:\\?["'])\s*:\s*\\?["'])[^"'\r\n]{1,512}?(\\?["'])/gi,
-      "$1[REDACTED]$2",
+      /\b([A-Za-z0-9_][A-Za-z0-9_.-]{0,63})(\s*[=:]\s*)("[^"\r\n]{1,512}"|'[^'\r\n]{1,512}')/g,
+      redactKeyValueFallback,
     )
     .replace(
-      /\b([A-Za-z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD|AUTH)[A-Za-z0-9_]{0,16}\s*[=:]\s*)("[^"\r\n]{1,512}"|'[^'\r\n]{1,512}')/gi,
-      '$1"[REDACTED]"',
-    )
-    .replace(
-      /\b([A-Za-z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD|AUTH)[A-Za-z0-9_]{0,16}\s*[=:]\s*)[^\s"'`;&|]{4,512}/gi,
-      "$1[REDACTED]",
+      /\b([A-Za-z0-9_][A-Za-z0-9_.-]{0,63})(\s*[=:]\s*)([^\s"'`;&|]{4,512})/g,
+      redactKeyValueFallback,
     )
     .replace(
       /\b(?:tf_sk_|sk-proj-|sk-ant-|sk-(?:live|test)_|sk-[A-Za-z0-9]|gh[pousr]_|github_pat_|glpat-|npm_[A-Za-z0-9]{8,}|pypi-|hf_[A-Za-z0-9]{8,}|AKIA|ASIA|AIza|xox[baprs]-|fasfas-)[A-Za-z0-9._-]{8,512}/g,
@@ -112,14 +503,16 @@ const redactBounded = (s) =>
     .replace(/\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\b/g, "[REDACTED_JWT]")
 
 // Redacts before bounding so a secret cannot straddle a truncation boundary.
-// Large inputs are split into bounded head/tail windows that are redacted
-// independently; callers only ever display bounded prefixes/suffixes of them.
+// The linear structured scanner runs over the whole string first; large inputs
+// are then split into bounded head/tail windows that are regex-redacted
+// independently. Callers only ever display bounded prefixes/suffixes.
 const redactSecrets = (s) => {
   if (typeof s !== "string" || s.length === 0) return s
-  if (s.length <= REDACT_WHOLE_LIMIT) return redactBounded(s)
-  const head = redactBounded(s.slice(0, REDACT_EDGE))
-  const tail = redactBounded(s.slice(-REDACT_EDGE))
-  return head + "\n… (" + (s.length - REDACT_EDGE * 2) + " characters cut) …\n" + tail
+  const scanned = redactStructuredText(s)
+  if (scanned.length <= REDACT_WHOLE_LIMIT) return redactBounded(scanned)
+  const head = redactBounded(scanned.slice(0, REDACT_EDGE))
+  const tail = redactBounded(scanned.slice(-REDACT_EDGE))
+  return head + "\n… (" + (scanned.length - REDACT_EDGE * 2) + " characters cut) …\n" + tail
 }
 
 const redactDeep = (value, depth = 0, seen = new WeakSet()) => {
@@ -135,10 +528,38 @@ const redactDeep = (value, depth = 0, seen = new WeakSet()) => {
     if (Array.isArray(value)) {
       return value.slice(0, 256).map((item) => redactDeep(item, depth + 1, seen))
     }
-    const out = {}
+    const out = Object.create(null)
     for (const key of Object.keys(value).slice(0, 256)) {
       try {
-        out[key] = redactDeep(value[key], depth + 1, seen)
+        const cls = classifyKey(key)
+        const desc = Object.getOwnPropertyDescriptor(value, key)
+        if (!desc) continue
+        if (!("value" in desc)) {
+          out[key] = cls === "sensitive" || cls === "token" ? "[REDACTED]" : "[Accessor]"
+          continue
+        }
+        const child = desc.value
+        if (child === null || child === undefined) {
+          out[key] = child
+          continue
+        }
+        if (cls === "sensitive") {
+          out[key] = "[REDACTED]"
+          continue
+        }
+        if (cls === "counter") {
+          out[key] = isNumericUsage(child, 0, true)
+            ? redactDeep(child, depth + 1, seen)
+            : "[REDACTED]"
+          continue
+        }
+        if (cls === "token") {
+          out[key] = isNumericUsage(child, 0, false)
+            ? redactDeep(child, depth + 1, seen)
+            : "[REDACTED]"
+          continue
+        }
+        out[key] = redactDeep(child, depth + 1, seen)
       } catch {
         out[key] = "[Unserializable]"
       }
@@ -172,9 +593,9 @@ const normalizeArgs = (args) => {
   return out
 }
 
-const extractOutputTail = (raw) => {
-  if (!raw || typeof raw !== "string") return null
-  const lines = redactSecrets(raw)
+const extractOutputTail = (redacted) => {
+  if (!redacted || typeof redacted !== "string") return null
+  const lines = redacted
     .split(/\r?\n/)
     .map((l) => l.trim())
     .filter(Boolean)
@@ -261,6 +682,13 @@ const safeJson = (obj) => {
       serializationError: true,
     })
   }
+}
+
+const safeText = (value) => {
+  if (value == null) return ""
+  if (typeof value === "string") return value
+  if (typeof value === "object") return safeJson(redactDeep(value))
+  return String(value)
 }
 
 const writeLine = (obj) => {
@@ -366,8 +794,10 @@ const createBridge = (ctx = {}) => {
       tool,
       callID: t.id || t.callID || null,
       filePath: args.filePath || null,
-      command: redactSecrets(args.command || null),
-      toolTitle: cut(redactSecrets(args.description || args.filePath || tool), 160),
+      command: args.command
+        ? cut(redactSecrets(safeText(args.command)), 2000)
+        : null,
+      toolTitle: cut(redactSecrets(safeText(args.description || args.filePath || tool)), 160),
     })
   }
 
@@ -390,10 +820,12 @@ const createBridge = (ctx = {}) => {
       status: isError ? "error" : "completed",
       exit,
       filePath: args.filePath || null,
-      command: redactSecrets(args.command || null),
-      toolTitle: cut(redactSecrets(args.description || args.filePath || tool), 160),
+      command: args.command
+        ? cut(redactSecrets(safeText(args.command)), 2000)
+        : null,
+      toolTitle: cut(redactSecrets(safeText(args.description || args.filePath || tool)), 160),
       output: ends(safeOut, 2000),
-      outputTail: extractOutputTail(outText),
+      outputTail: extractOutputTail(safeOut),
       ...(todos ? { todos } : {}),
     })
   }

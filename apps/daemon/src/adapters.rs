@@ -1,5 +1,7 @@
 use crate::*;
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
+use std::fs::File;
 use std::io::{BufRead, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -188,6 +190,15 @@ fn epoch_to_iso_ms(raw: i64) -> String {
 type GitRepoFileMap = HashMap<String, (i64, i64, bool, i64)>;
 type GitRootSessions = (String, String, Vec<(String, bool)>);
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SpoolFileStamp {
+    file_id: Option<(u32, u32, u32)>,
+    prefix_len: u64,
+    prefix_hash: [u8; 32],
+    observed_len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
 #[derive(Default)]
 pub(crate) struct MultiTailRegistry {
     pub opencode_cursors: HashMap<String, i64>,
@@ -195,6 +206,7 @@ pub(crate) struct MultiTailRegistry {
     pub opencode_db_min_ms: i64,
     pub opencode_cold_backfill_done: bool,
     pub opencode_spool_offset: u64,
+    pub opencode_spool_stamp: Option<SpoolFileStamp>,
     pub opencode_spool_started: HashSet<String>,
     pub git_snapshots: HashMap<String, (i64, String)>,
     pub git_repo_files: HashMap<String, GitRepoFileMap>,
@@ -1227,6 +1239,15 @@ fn reconcile_opencode_v2_sessions(
                 )
             })
             .unwrap_or(false);
+        let is_finished_proj = proj_opt
+            .as_ref()
+            .map(|p| p.lifecycle == "finished_reported")
+            .unwrap_or(false);
+        let is_db_reactivation = !treat_as_idle
+            && norm_busy > 0
+            && recent
+            && is_finished_proj
+            && state_cursor > prev_cursor;
 
         if let Ok(mut mmap) = crate::opencode_meta_map().lock() {
             let meta = mmap.entry(raw_id.clone()).or_default();
@@ -1249,12 +1270,29 @@ fn reconcile_opencode_v2_sessions(
                 meta.context_tokens = Some(total_tokens);
             }
             if compacting_ts.is_some() && !treat_as_idle {
+                if is_db_reactivation {
+                    meta.waiting_kind = None;
+                    meta.waiting_detail = None;
+                    meta.current_action_label = None;
+                    meta.current_action_detail = None;
+                    meta.live_output_tail = None;
+                }
                 meta.sub_state = Some("compacting".to_string());
+                meta.failure_summary = None;
             } else if treat_as_idle {
                 meta.waiting_kind = None;
                 meta.waiting_detail = None;
                 meta.current_action_label = None;
                 meta.current_action_detail = None;
+                meta.live_output_tail = None;
+                let needs_finish = is_idle_proj || proj_opt.is_none();
+                if needs_finish
+                    || state_cursor > prev_cursor
+                    || outcome_str != "failed"
+                    || !is_idle_in_db
+                {
+                    meta.failure_summary = None;
+                }
                 meta.sub_state = if is_cold_backfill && !is_idle_in_db {
                     None
                 } else {
@@ -1269,6 +1307,19 @@ fn reconcile_opencode_v2_sessions(
                 meta.waiting_kind = None;
                 meta.waiting_detail = None;
                 meta.sub_state = None;
+                meta.failure_summary = None;
+                if state_cursor > prev_cursor {
+                    meta.live_output_tail = None;
+                }
+            } else if is_db_reactivation {
+                // Finished -> active transition observed in the DB.
+                meta.waiting_kind = None;
+                meta.waiting_detail = None;
+                meta.current_action_label = None;
+                meta.current_action_detail = None;
+                meta.sub_state = None;
+                meta.failure_summary = None;
+                meta.live_output_tail = None;
             }
             prune_opencode_meta(&mut mmap, &raw_id);
         }
@@ -2276,10 +2327,124 @@ fn prune_hash_set(set: &mut HashSet<String>, keep: usize) {
     }
 }
 
-pub(crate) fn ingest_opencode_spool(journal: &Journal, reg: &mut MultiTailRegistry) -> IngestStats {
-    let started = std::time::Instant::now();
-    let started_at = now_iso();
-    let mut stats = IngestStats {
+const SPOOL_PREFIX_BYTES: u64 = 4096;
+
+fn rotated_spool_path(base: &Path) -> PathBuf {
+    let mut os = base.as_os_str().to_os_string();
+    os.push(".1");
+    PathBuf::from(os)
+}
+
+#[cfg(windows)]
+fn spool_file_id(file: &std::fs::File) -> Option<(u32, u32, u32)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+    if ok == 0 {
+        None
+    } else {
+        Some((
+            info.dwVolumeSerialNumber,
+            info.nFileIndexHigh,
+            info.nFileIndexLow,
+        ))
+    }
+}
+
+#[cfg(not(windows))]
+fn spool_file_id(_file: &std::fs::File) -> Option<(u32, u32, u32)> {
+    None
+}
+
+fn file_modified(file: &File) -> Option<std::time::SystemTime> {
+    file.metadata().ok().and_then(|m| m.modified().ok())
+}
+
+fn stamp_spool_file(file: &mut File, len: u64) -> Option<SpoolFileStamp> {
+    if len == 0 {
+        return None;
+    }
+    let file_id = spool_file_id(file);
+    let modified = file_modified(file);
+    let n = len.min(SPOOL_PREFIX_BYTES) as usize;
+    file.seek(SeekFrom::Start(0)).ok()?;
+    let mut buf = [0u8; SPOOL_PREFIX_BYTES as usize];
+    file.read_exact(&mut buf[..n]).ok()?;
+    let mut h = Sha256::new();
+    h.update(&buf[..n]);
+    let prefix_hash: [u8; 32] = h.finalize().into();
+    Some(SpoolFileStamp {
+        file_id,
+        prefix_len: n as u64,
+        prefix_hash,
+        observed_len: len,
+        modified,
+    })
+}
+
+fn match_and_refresh_stamp(
+    file: &mut File,
+    len: u64,
+    prev: &SpoolFileStamp,
+) -> Option<SpoolFileStamp> {
+    if len < prev.prefix_len || len < prev.observed_len {
+        return None;
+    }
+    // Only a same-length modification is treated as an in-place rewrite. A
+    // normal append also changes `modified`, so never compare it when len grew.
+    let modified = file_modified(file);
+    if len == prev.observed_len && modified != prev.modified {
+        return None;
+    }
+    let cur_id = spool_file_id(file);
+    if let (Some(a), Some(b)) = (prev.file_id, cur_id) {
+        if a != b {
+            return None;
+        }
+    }
+    let stored_id = prev.file_id.or(cur_id);
+    let new_len = len.min(SPOOL_PREFIX_BYTES);
+    let prev_len = prev.prefix_len as usize;
+    let new_len_usize = new_len as usize;
+    if prev_len == 0 || prev_len > new_len_usize {
+        return None;
+    }
+    file.seek(SeekFrom::Start(0)).ok()?;
+    let mut buf = [0u8; SPOOL_PREFIX_BYTES as usize];
+    file.read_exact(&mut buf[..prev_len]).ok()?;
+    let mut h = Sha256::new();
+    h.update(&buf[..prev_len]);
+    let digest: [u8; 32] = h.finalize().into();
+    if digest != prev.prefix_hash {
+        return None;
+    }
+    if new_len_usize > prev_len {
+        file.read_exact(&mut buf[prev_len..new_len_usize]).ok()?;
+        let mut h2 = Sha256::new();
+        h2.update(&buf[..new_len_usize]);
+        let full: [u8; 32] = h2.finalize().into();
+        return Some(SpoolFileStamp {
+            file_id: stored_id,
+            prefix_len: new_len,
+            prefix_hash: full,
+            observed_len: len,
+            modified,
+        });
+    }
+    Some(SpoolFileStamp {
+        file_id: stored_id,
+        prefix_len: prev.prefix_len,
+        prefix_hash: prev.prefix_hash,
+        observed_len: len,
+        modified,
+    })
+}
+
+fn empty_spool_stats(started_at: String) -> IngestStats {
+    IngestStats {
         files_discovered: 0,
         files_processed: 0,
         files_capped: 0,
@@ -2293,39 +2458,175 @@ pub(crate) fn ingest_opencode_spool(journal: &Journal, reg: &mut MultiTailRegist
         started_at: started_at.clone(),
         finished_at: started_at,
         duration_ms: 0,
-    };
-    let Some(path) = opencode_spool_path() else {
-        return stats;
-    };
-    stats.files_discovered = 1;
-    let mut file = match std::fs::File::open(&path) {
-        Ok(f) => f,
-        Err(_) => return stats,
-    };
-    stats.files_processed = 1;
-    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
-    if len == reg.opencode_spool_offset {
-        return stats;
     }
-    if len < reg.opencode_spool_offset {
-        reg.opencode_spool_offset = 0;
+}
+
+fn finalize_spool_stats(
+    mut stats: IngestStats,
+    reg: &mut MultiTailRegistry,
+    started: std::time::Instant,
+    sessions_seen: usize,
+) -> IngestStats {
+    stats.sessions_seen = sessions_seen;
+    if stats.files_processed > 0 {
+        reg.active_adapters.insert("opencode".to_string());
     }
-    if file
-        .seek(SeekFrom::Start(reg.opencode_spool_offset))
-        .is_err()
-    {
-        reg.opencode_spool_offset = 0;
-        let _ = file.seek(SeekFrom::Start(0));
+    stats.finished_at = now_iso();
+    stats.duration_ms = started.elapsed().as_millis() as i64;
+    stats
+}
+
+pub(crate) fn ingest_opencode_spool(journal: &Journal, reg: &mut MultiTailRegistry) -> IngestStats {
+    match opencode_spool_path() {
+        Some(path) => ingest_opencode_spool_at(&path, journal, reg),
+        None => empty_spool_stats(now_iso()),
     }
-    let sref = sha256_hex(&format!("opencode-spool:{}", path.to_string_lossy()));
-    let mut reader = std::io::BufReader::new(file);
+}
+
+fn ingest_opencode_spool_at(
+    path: &Path,
+    journal: &Journal,
+    reg: &mut MultiTailRegistry,
+) -> IngestStats {
+    let started = std::time::Instant::now();
+    let started_at = now_iso();
+    let mut stats = empty_spool_stats(started_at);
     let mut sids: HashSet<String> = HashSet::new();
+    stats.files_discovered = 1;
+    let sref = sha256_hex(&format!("opencode-spool:{}", path.to_string_lossy()));
+
+    let (mut base_file, base_len) = match std::fs::File::open(path) {
+        Ok(file) => match file.metadata() {
+            Ok(meta) => (Some(file), Some(meta.len())),
+            Err(_) => (Some(file), None),
+        },
+        Err(_) => (None, None),
+    };
+    let base_open_ok = base_file.is_some();
+    let base_available = base_open_ok && base_len.is_some();
+    if base_open_ok {
+        stats.files_processed = 1;
+    }
+    let mut same_file_done = false;
+
+    if base_available {
+        let len = base_len.unwrap_or(0);
+        if let Some(prev) = reg.opencode_spool_stamp.clone() {
+            if let Some(refreshed) =
+                match_and_refresh_stamp(base_file.as_mut().expect("base file present"), len, &prev)
+            {
+                if len >= reg.opencode_spool_offset {
+                    reg.opencode_spool_stamp = Some(refreshed);
+                    if len > reg.opencode_spool_offset {
+                        let _ = drain_spool_file(
+                            base_file.take().expect("base file present"),
+                            reg.opencode_spool_offset,
+                            &sref,
+                            journal,
+                            reg,
+                            &mut stats,
+                            &mut sids,
+                        );
+                    }
+                    same_file_done = true;
+                }
+            }
+        }
+    }
+
+    if !same_file_done {
+        let prev = reg.opencode_spool_stamp.clone();
+        if let Some(prev) = prev {
+            let rotated = rotated_spool_path(path);
+            let mut tail = None;
+            if let Ok(mut rfile) = std::fs::File::open(&rotated) {
+                if let Ok(meta) = rfile.metadata() {
+                    let rlen = meta.len();
+                    if rlen > reg.opencode_spool_offset {
+                        if let Some(refreshed) = match_and_refresh_stamp(&mut rfile, rlen, &prev) {
+                            tail = Some((rfile, refreshed));
+                        }
+                    }
+                }
+            }
+            if let Some((rfile, refreshed)) = tail {
+                if !drain_rotated_tail(rfile, refreshed, &sref, journal, reg, &mut stats, &mut sids)
+                {
+                    return finalize_spool_stats(stats, reg, started, sids.len());
+                }
+            }
+        }
+        if !base_available {
+            return finalize_spool_stats(stats, reg, started, sids.len());
+        }
+        reg.opencode_spool_offset = 0;
+        let mut base_file = base_file.take().expect("base file present");
+        let len = base_len.unwrap_or(0);
+        if len == 0 {
+            reg.opencode_spool_stamp = None;
+            return finalize_spool_stats(stats, reg, started, sids.len());
+        }
+        let Some(stamp) = stamp_spool_file(&mut base_file, len) else {
+            reg.opencode_spool_stamp = None;
+            return finalize_spool_stats(stats, reg, started, sids.len());
+        };
+        reg.opencode_spool_stamp = Some(stamp);
+        let _ = drain_spool_file(base_file, 0, &sref, journal, reg, &mut stats, &mut sids);
+    }
+
+    finalize_spool_stats(stats, reg, started, sids.len())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drain_rotated_tail<R: Read + Seek>(
+    rfile: R,
+    refreshed: SpoolFileStamp,
+    sref: &str,
+    journal: &Journal,
+    reg: &mut MultiTailRegistry,
+    stats: &mut IngestStats,
+    sids: &mut HashSet<String>,
+) -> bool {
+    stats.files_processed = 1;
+    let io_error = drain_spool_file(
+        rfile,
+        reg.opencode_spool_offset,
+        sref,
+        journal,
+        reg,
+        stats,
+        sids,
+    );
+    // Keep the refreshed .1 stamp and the offset preserved by drain_spool_file
+    // so the next ingest retries the unread bytes. Advancing to the new base
+    // after a read error would permanently drop the unread rotated tail.
+    reg.opencode_spool_stamp = Some(refreshed);
+    !io_error
+}
+
+fn drain_spool_file<R: Read + Seek>(
+    mut file: R,
+    start_offset: u64,
+    sref: &str,
+    journal: &Journal,
+    reg: &mut MultiTailRegistry,
+    stats: &mut IngestStats,
+    sids: &mut HashSet<String>,
+) -> bool {
+    let sref = sref.to_string();
+    if file.seek(SeekFrom::Start(start_offset)).is_err() {
+        stats.errors += 1;
+        reg.opencode_spool_offset = start_offset;
+        return true;
+    }
+    let mut offset = start_offset;
+    let mut reader = std::io::BufReader::new(file);
     let mut cutoff_cache: HashMap<String, i64> = HashMap::new();
     loop {
         let (bytes, consumed) = match read_spool_line_bounded(&mut reader, MAX_SPOOL_LINE_BYTES) {
             Ok(SpoolLineRead::Line(bytes, n)) => (bytes, n),
             Ok(SpoolLineRead::TooLong(n)) => {
-                reg.opencode_spool_offset += n;
+                offset += n;
                 stats.errors += 1;
                 stats.truncated = true;
                 continue;
@@ -2333,10 +2634,11 @@ pub(crate) fn ingest_opencode_spool(journal: &Journal, reg: &mut MultiTailRegist
             Ok(SpoolLineRead::Incomplete) | Ok(SpoolLineRead::Eof) => break,
             Err(_) => {
                 stats.errors += 1;
-                break;
+                reg.opencode_spool_offset = offset;
+                return true;
             }
         };
-        reg.opencode_spool_offset += consumed;
+        offset += consumed;
         let line = String::from_utf8_lossy(&bytes);
         let text = line.trim();
         if text.is_empty() {
@@ -2469,6 +2771,7 @@ pub(crate) fn ingest_opencode_spool(journal: &Journal, reg: &mut MultiTailRegist
                     entry.waiting_kind = None;
                     entry.waiting_detail = None;
                     entry.sub_state = None;
+                    entry.failure_summary = None;
                     if let Some(tool) = v
                         .get("tool")
                         .and_then(Value::as_str)
@@ -2483,9 +2786,11 @@ pub(crate) fn ingest_opencode_spool(journal: &Journal, reg: &mut MultiTailRegist
                 }
                 "retrying" => {
                     entry.sub_state = Some("retrying".to_string());
+                    entry.failure_summary = None;
                 }
                 "compacting" => {
                     entry.sub_state = Some("compacting".to_string());
+                    entry.failure_summary = None;
                 }
                 "waiting" => {
                     let wk = sanitize_waiting_kind(
@@ -2499,6 +2804,8 @@ pub(crate) fn ingest_opencode_spool(journal: &Journal, reg: &mut MultiTailRegist
                         .and_then(Value::as_str)
                         .and_then(|s| sanitize_opencode_meta_text(s, 180));
                     entry.sub_state = None;
+                    entry.failure_summary = None;
+                    entry.live_output_tail = None;
                 }
                 "idle" => {
                     let outcome = v
@@ -2507,6 +2814,10 @@ pub(crate) fn ingest_opencode_spool(journal: &Journal, reg: &mut MultiTailRegist
                         .unwrap_or("succeeded");
                     entry.waiting_kind = None;
                     entry.waiting_detail = None;
+                    entry.failure_summary = None;
+                    entry.current_action_label = None;
+                    entry.current_action_detail = None;
+                    entry.live_output_tail = None;
                     entry.sub_state = if outcome == "interrupted" {
                         Some("interrupted".to_string())
                     } else {
@@ -2524,6 +2835,7 @@ pub(crate) fn ingest_opencode_spool(journal: &Journal, reg: &mut MultiTailRegist
                 }
                 "tool_after" => {
                     entry.sub_state = None;
+                    entry.failure_summary = None;
                     let tool = v.get("tool").and_then(Value::as_str).unwrap_or("tool");
                     let tool: String = tool
                         .chars()
@@ -2724,13 +3036,8 @@ pub(crate) fn ingest_opencode_spool(journal: &Journal, reg: &mut MultiTailRegist
         stats.events_inserted += outcome.inserted;
         stats.events_duplicates += outcome.duplicates;
     }
-    stats.sessions_seen = sids.len();
-    if stats.files_processed > 0 {
-        reg.active_adapters.insert("opencode".to_string());
-    }
-    stats.finished_at = now_iso();
-    stats.duration_ms = started.elapsed().as_millis() as i64;
-    stats
+    reg.opencode_spool_offset = offset;
+    false
 }
 
 pub(crate) fn ingest_opencode_spool_fast(
@@ -3210,6 +3517,9 @@ fn enrich_opencode_meta_from_spool(sid: &str, kind: &str, v: &Value, obs: &str) 
             } else {
                 Some(redacted)
             };
+            meta.failure_summary = None;
+            meta.sub_state = None;
+            meta.live_output_tail = None;
         }
         "session_error" | "failed" => {
             if let Some(msg) = v
@@ -3218,21 +3528,26 @@ fn enrich_opencode_meta_from_spool(sid: &str, kind: &str, v: &Value, obs: &str) 
                 .and_then(Value::as_str)
             {
                 let cleaned = clip_clean_chars(&crate::redact_secrets_str(msg), 240);
-                if !cleaned.is_empty() {
-                    meta.failure_summary = Some(cleaned);
-                }
-            } else if let Some(fs) = meta.failure_summary.take() {
-                meta.failure_summary = Some(clip_clean_chars(&crate::redact_secrets_str(&fs), 240));
+                meta.failure_summary = if cleaned.is_empty() {
+                    None
+                } else {
+                    Some(cleaned)
+                };
+            } else {
+                meta.failure_summary = None;
             }
             meta.waiting_kind = None;
             meta.waiting_detail = None;
             meta.sub_state = Some("failed".to_string());
             meta.current_action_label = None;
             meta.current_action_detail = None;
+            meta.live_output_tail = None;
         }
         "idle" | "session_idle" | "finished" | "interrupted" => {
             meta.waiting_kind = None;
             meta.waiting_detail = None;
+            meta.failure_summary = None;
+            meta.live_output_tail = None;
             if kind == "interrupted"
                 || v.get("outcome").and_then(Value::as_str) == Some("interrupted")
             {
@@ -3557,6 +3872,7 @@ fn attach_bounded_git_patches(root_str: &str, head_ok: bool, files: &mut [GitDif
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
 
     #[test]
     fn filter_git_diff_for_session_excludes_unrelated_dirty_files() {
@@ -3672,6 +3988,7 @@ mod tests {
 
     #[test]
     fn enrich_opencode_meta_clears_thinking_on_failed() {
+        let _meta_guard = crate::lock_opencode_meta_tests();
         let sid = "ses_test_failed_clear";
         enrich_opencode_meta_from_spool(sid, "prompt", &json!({}), "2026-12-16T10:00:00Z");
         {
@@ -3696,20 +4013,808 @@ mod tests {
         );
     }
 
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn create(prefix: &str, tag: &str) -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let dir =
+                std::env::temp_dir().join(format!("{prefix}-{tag}-{}-{nanos}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn spool(tag: &str) -> Self {
+            Self::create("awr-spool", tag)
+        }
+    }
+
+    impl std::ops::Deref for TestDir {
+        type Target = PathBuf;
+
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn spool_line(seq: u64, at: i64, kind: &str, sid: &str) -> String {
+        json!({
+            "v": 1, "boot": 42, "seq": seq, "at": at, "type": kind,
+            "sessionID": sid, "title": sid
+        })
+        .to_string()
+    }
+
+    fn spool_line_padded(seq: u64, at: i64, sid: &str, pad_len: usize) -> String {
+        json!({
+            "v": 1, "boot": 42, "seq": seq, "at": at, "type": "prompt",
+            "sessionID": sid, "title": sid, "pad": "x".repeat(pad_len)
+        })
+        .to_string()
+    }
+
+    fn spool_line_exact_len(seq: u64, at: i64, sid: &str, target_len: usize) -> String {
+        let empty = json!({
+            "v": 1, "boot": 42, "seq": seq, "at": at, "type": "prompt",
+            "sessionID": sid, "title": sid, "pad": ""
+        })
+        .to_string();
+        let extra = target_len.saturating_sub(empty.len());
+        spool_line_padded(seq, at, sid, extra)
+    }
+
+    fn write_spool_lines(path: &Path, lines: &[String]) {
+        let mut out = String::new();
+        for line in lines {
+            out.push_str(line);
+            out.push('\n');
+        }
+        std::fs::write(path, out).unwrap();
+    }
+
+    fn append_spool_lines(path: &Path, lines: &[String]) {
+        let mut f = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+        for line in lines {
+            f.write_all(line.as_bytes()).unwrap();
+            f.write_all(b"\n").unwrap();
+        }
+        f.flush().unwrap();
+    }
+
+    fn set_spool_mtime(path: &Path, modified: std::time::SystemTime) {
+        let f = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        f.set_times(std::fs::FileTimes::new().set_modified(modified))
+            .unwrap();
+    }
+
+    struct FailingSpoolReader {
+        inner: File,
+        remaining: usize,
+    }
+
+    impl std::io::Read for FailingSpoolReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.remaining == 0 {
+                return Err(std::io::Error::other("injected spool read error"));
+            }
+            let max = buf.len().min(self.remaining);
+            let n = self.inner.read(&mut buf[..max])?;
+            self.remaining -= n;
+            Ok(n)
+        }
+    }
+
+    impl std::io::Seek for FailingSpoolReader {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+
+    fn spool_session_activity_count(journal: &Journal, sid: &str) -> usize {
+        journal
+            .all_events()
+            .unwrap()
+            .iter()
+            .filter(|e| e.session_id == sid && e.event_type == "session.activity_observed")
+            .count()
+    }
+
+    fn spool_has_session(journal: &Journal, sid: &str) -> bool {
+        journal
+            .all_events()
+            .unwrap()
+            .iter()
+            .any(|e| e.session_id == sid)
+    }
+
     #[test]
-    fn spool_ingest_bounds_lines_respects_cutoff_and_recovers_partial_tail() {
-        use std::io::Write;
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let dir =
-            std::env::temp_dir().join(format!("awr-spool-unit-{}-{nanos}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+    fn spool_rotation_drains_unread_tail_from_dot_one_and_reads_new_file_from_zero() {
+        let dir = TestDir::spool("rotate-tail");
         let spool_path = dir.join("spool.jsonl");
         let journal_path = dir.join("journal.jsonl");
-        let prev_spool = std::env::var("AWR_OPENCODE_SPOOL").ok();
-        std::env::set_var("AWR_OPENCODE_SPOOL", &spool_path);
+        let journal = Journal::open(&journal_path.to_string_lossy()).unwrap();
+        let mut reg = MultiTailRegistry::default();
+
+        write_spool_lines(
+            &spool_path,
+            &[
+                spool_line(1, 1_000, "prompt", "ses_rot_a1"),
+                spool_line(2, 1_001, "prompt", "ses_rot_a2"),
+            ],
+        );
+        let first = ingest_opencode_spool_at(&spool_path, &journal, &mut reg);
+        assert_eq!(first.errors, 0);
+        let old_offset = reg.opencode_spool_offset;
+        assert!(old_offset > 0);
+
+        append_spool_lines(
+            &spool_path,
+            &[spool_line(3, 1_002, "prompt", "ses_rot_tail")],
+        );
+        let rotated = rotated_spool_path(&spool_path);
+        std::fs::rename(&spool_path, &rotated).unwrap();
+        let new_base = spool_line_padded(4, 1_003, "ses_rot_base", 600);
+        write_spool_lines(&spool_path, &[new_base]);
+        assert!(std::fs::metadata(&spool_path).unwrap().len() > old_offset);
+
+        let second = ingest_opencode_spool_at(&spool_path, &journal, &mut reg);
+        assert_eq!(second.errors, 0, "{second:?}");
+        assert_eq!(spool_session_activity_count(&journal, "ses_rot_tail"), 1);
+        assert_eq!(spool_session_activity_count(&journal, "ses_rot_base"), 1);
+        let evs = journal.all_events().unwrap();
+        let tail_pos = evs
+            .iter()
+            .position(|e| e.session_id == "ses_rot_tail")
+            .unwrap();
+        let base_pos = evs
+            .iter()
+            .position(|e| e.session_id == "ses_rot_base")
+            .unwrap();
+        assert!(
+            tail_pos < base_pos,
+            "rotated tail must be ingested before new base"
+        );
+        assert_eq!(
+            reg.opencode_spool_offset,
+            std::fs::metadata(&spool_path).unwrap().len()
+        );
+        drop(reg);
+        drop(journal);
+    }
+
+    #[test]
+    fn spool_replacement_with_longer_file_resets_to_zero() {
+        let dir = TestDir::spool("replace-longer");
+        let spool_path = dir.join("spool.jsonl");
+        let journal_path = dir.join("journal.jsonl");
+        let journal = Journal::open(&journal_path.to_string_lossy()).unwrap();
+        let mut reg = MultiTailRegistry::default();
+
+        write_spool_lines(
+            &spool_path,
+            &[
+                spool_line(1, 1_000, "prompt", "ses_rep_a1"),
+                spool_line(2, 1_001, "prompt", "ses_rep_a2"),
+            ],
+        );
+        let first = ingest_opencode_spool_at(&spool_path, &journal, &mut reg);
+        assert_eq!(first.errors, 0);
+        let old_offset = reg.opencode_spool_offset;
+        assert!(old_offset > 0);
+
+        let b = vec![
+            spool_line_padded(10, 2_000, "ses_rep_b1", 120),
+            spool_line_padded(11, 2_001, "ses_rep_b2", 120),
+        ];
+        write_spool_lines(&spool_path, &b);
+        assert!(std::fs::metadata(&spool_path).unwrap().len() >= old_offset);
+        assert!(!rotated_spool_path(&spool_path).exists());
+
+        let second = ingest_opencode_spool_at(&spool_path, &journal, &mut reg);
+        assert_eq!(second.errors, 0, "{second:?}");
+        assert_eq!(second.events_duplicates, 0, "{second:?}");
+        assert_eq!(spool_session_activity_count(&journal, "ses_rep_b1"), 1);
+        assert_eq!(spool_session_activity_count(&journal, "ses_rep_b2"), 1);
+        assert_eq!(
+            reg.opencode_spool_offset,
+            std::fs::metadata(&spool_path).unwrap().len()
+        );
+        drop(reg);
+        drop(journal);
+    }
+
+    #[test]
+    fn spool_same_length_overwrite_is_detected() {
+        let dir = TestDir::spool("same-len");
+        let spool_path = dir.join("spool.jsonl");
+        let journal_path = dir.join("journal.jsonl");
+        let journal = Journal::open(&journal_path.to_string_lossy()).unwrap();
+        let mut reg = MultiTailRegistry::default();
+
+        let a = spool_line_padded(1, 1_000, "ses_same_aaa", 200);
+        let b = spool_line_padded(1, 1_000, "ses_same_bbb", 200);
+        assert_eq!(a.len(), b.len());
+        write_spool_lines(&spool_path, &[a]);
+        let first = ingest_opencode_spool_at(&spool_path, &journal, &mut reg);
+        assert_eq!(first.errors, 0);
+        let old_offset = reg.opencode_spool_offset;
+        assert_eq!(old_offset, std::fs::metadata(&spool_path).unwrap().len());
+
+        write_spool_lines(&spool_path, &[b]);
+        assert_eq!(
+            std::fs::metadata(&spool_path).unwrap().len(),
+            old_offset,
+            "overwrite must preserve exact byte length"
+        );
+        let second = ingest_opencode_spool_at(&spool_path, &journal, &mut reg);
+        assert_eq!(second.errors, 0, "{second:?}");
+        assert_eq!(second.events_duplicates, 0, "{second:?}");
+        assert_eq!(spool_session_activity_count(&journal, "ses_same_bbb"), 1);
+        assert_eq!(reg.opencode_spool_offset, old_offset);
+        drop(reg);
+        drop(journal);
+    }
+
+    #[test]
+    fn spool_truncate_and_regrow_resets_to_zero() {
+        let dir = TestDir::spool("truncate-regrow");
+        let spool_path = dir.join("spool.jsonl");
+        let journal_path = dir.join("journal.jsonl");
+        let journal = Journal::open(&journal_path.to_string_lossy()).unwrap();
+        let mut reg = MultiTailRegistry::default();
+
+        write_spool_lines(
+            &spool_path,
+            &[spool_line_padded(1, 1_000, "ses_trunc_a", 200)],
+        );
+        let first = ingest_opencode_spool_at(&spool_path, &journal, &mut reg);
+        assert_eq!(first.errors, 0);
+        let old_offset = reg.opencode_spool_offset;
+
+        std::fs::write(&spool_path, b"").unwrap();
+        let b = vec![
+            spool_line_padded(10, 2_000, "ses_trunc_b1", 180),
+            spool_line_padded(11, 2_001, "ses_trunc_b2", 180),
+        ];
+        write_spool_lines(&spool_path, &b);
+        assert!(std::fs::metadata(&spool_path).unwrap().len() >= old_offset);
+
+        let second = ingest_opencode_spool_at(&spool_path, &journal, &mut reg);
+        assert_eq!(second.errors, 0, "{second:?}");
+        assert_eq!(second.events_duplicates, 0, "{second:?}");
+        assert_eq!(spool_session_activity_count(&journal, "ses_trunc_b1"), 1);
+        assert_eq!(spool_session_activity_count(&journal, "ses_trunc_b2"), 1);
+        assert_eq!(
+            reg.opencode_spool_offset,
+            std::fs::metadata(&spool_path).unwrap().len()
+        );
+        drop(reg);
+        drop(journal);
+    }
+
+    #[test]
+    fn spool_rotation_rename_before_append_race_recovers_tail() {
+        let dir = TestDir::spool("rename-race");
+        let spool_path = dir.join("spool.jsonl");
+        let journal_path = dir.join("journal.jsonl");
+        let journal = Journal::open(&journal_path.to_string_lossy()).unwrap();
+        let mut reg = MultiTailRegistry::default();
+
+        write_spool_lines(&spool_path, &[spool_line(1, 1_000, "prompt", "ses_race_a")]);
+        let first = ingest_opencode_spool_at(&spool_path, &journal, &mut reg);
+        assert_eq!(first.errors, 0);
+
+        append_spool_lines(
+            &spool_path,
+            &[spool_line(2, 1_001, "prompt", "ses_race_tail")],
+        );
+        std::fs::rename(&spool_path, rotated_spool_path(&spool_path)).unwrap();
+        assert!(!spool_path.exists());
+
+        let race = ingest_opencode_spool_at(&spool_path, &journal, &mut reg);
+        assert_eq!(race.errors, 0, "{race:?}");
+        assert_eq!(spool_session_activity_count(&journal, "ses_race_tail"), 1);
+        assert_eq!(
+            reg.opencode_spool_offset,
+            std::fs::metadata(rotated_spool_path(&spool_path))
+                .unwrap()
+                .len()
+        );
+
+        write_spool_lines(
+            &spool_path,
+            &[spool_line(3, 1_002, "prompt", "ses_race_base")],
+        );
+        let next = ingest_opencode_spool_at(&spool_path, &journal, &mut reg);
+        assert_eq!(next.errors, 0, "{next:?}");
+        assert_eq!(next.events_duplicates, 0, "{next:?}");
+        assert_eq!(spool_session_activity_count(&journal, "ses_race_tail"), 1);
+        assert_eq!(spool_session_activity_count(&journal, "ses_race_base"), 1);
+        assert_eq!(
+            reg.opencode_spool_offset,
+            std::fs::metadata(&spool_path).unwrap().len()
+        );
+        drop(reg);
+        drop(journal);
+    }
+
+    #[test]
+    fn spool_mismatched_dot_one_is_not_seeked() {
+        let dir = TestDir::spool("mismatch-dot-one");
+        let spool_path = dir.join("spool.jsonl");
+        let journal_path = dir.join("journal.jsonl");
+        let journal = Journal::open(&journal_path.to_string_lossy()).unwrap();
+        let mut reg = MultiTailRegistry::default();
+
+        write_spool_lines(
+            &spool_path,
+            &[spool_line_padded(1, 1_000, "ses_mis_a", 200)],
+        );
+        let first = ingest_opencode_spool_at(&spool_path, &journal, &mut reg);
+        assert_eq!(first.errors, 0);
+        let old_offset = reg.opencode_spool_offset;
+
+        // First line of the unrelated .1 has length exactly old_offset, so a
+        // buggy reader seeking to old_offset would land on the valid second line.
+        let unrelated_first =
+            spool_line_exact_len(50, 5_000, "ses_unrelated_skip", old_offset as usize);
+        let unrelated_second = spool_line(51, 5_001, "prompt", "ses_unrelated_after_seek");
+        write_spool_lines(
+            &rotated_spool_path(&spool_path),
+            &[unrelated_first, unrelated_second],
+        );
+        write_spool_lines(
+            &spool_path,
+            &[spool_line_padded(10, 2_000, "ses_mis_b", 200)],
+        );
+
+        let second = ingest_opencode_spool_at(&spool_path, &journal, &mut reg);
+        assert_eq!(second.errors, 0, "{second:?}");
+        assert_eq!(spool_session_activity_count(&journal, "ses_mis_b"), 1);
+        assert!(!spool_has_session(&journal, "ses_unrelated_skip"));
+        assert!(!spool_has_session(&journal, "ses_unrelated_after_seek"));
+        drop(reg);
+        drop(journal);
+    }
+
+    #[test]
+    fn spool_short_prefix_growth_past_4096_does_not_reset() {
+        let dir = TestDir::spool("prefix-growth");
+        let spool_path = dir.join("spool.jsonl");
+        let journal_path = dir.join("journal.jsonl");
+        let journal = Journal::open(&journal_path.to_string_lossy()).unwrap();
+        let mut reg = MultiTailRegistry::default();
+
+        write_spool_lines(&spool_path, &[spool_line(1, 1_000, "prompt", "ses_grow_a")]);
+        let first = ingest_opencode_spool_at(&spool_path, &journal, &mut reg);
+        assert_eq!(first.errors, 0);
+        let old_offset = reg.opencode_spool_offset;
+        assert!(old_offset < SPOOL_PREFIX_BYTES);
+
+        let mut appended = Vec::new();
+        appended.push(spool_line_padded(2, 1_001, "ses_grow_b", 4_000));
+        for seq in 3..=8 {
+            appended.push(spool_line(
+                seq,
+                1_000 + seq as i64,
+                "prompt",
+                &format!("ses_grow_{seq}"),
+            ));
+        }
+        append_spool_lines(&spool_path, &appended);
+        let new_len = std::fs::metadata(&spool_path).unwrap().len();
+        assert!(new_len > SPOOL_PREFIX_BYTES);
+
+        let second = ingest_opencode_spool_at(&spool_path, &journal, &mut reg);
+        assert_eq!(second.errors, 0, "{second:?}");
+        assert_eq!(second.events_duplicates, 0, "{second:?}");
+        assert_eq!(reg.opencode_spool_offset, new_len);
+        assert_eq!(
+            reg.opencode_spool_stamp.as_ref().unwrap().prefix_len,
+            SPOOL_PREFIX_BYTES
+        );
+        for sid in ["ses_grow_a", "ses_grow_b"] {
+            assert_eq!(spool_session_activity_count(&journal, sid), 1, "{sid}");
+        }
+        for seq in 3..=8 {
+            let sid = format!("ses_grow_{seq}");
+            assert_eq!(spool_session_activity_count(&journal, &sid), 1, "{sid}");
+        }
+
+        append_spool_lines(&spool_path, &[spool_line(9, 1_009, "prompt", "ses_grow_9")]);
+        let third = ingest_opencode_spool_at(&spool_path, &journal, &mut reg);
+        assert_eq!(third.errors, 0, "{third:?}");
+        assert_eq!(third.events_duplicates, 0, "{third:?}");
+        assert_eq!(spool_session_activity_count(&journal, "ses_grow_9"), 1);
+        drop(reg);
+        drop(journal);
+    }
+
+    #[test]
+    fn spool_rotation_with_empty_base_drains_tail_then_reads_later_base() {
+        let dir = TestDir::spool("empty-base");
+        let spool_path = dir.join("spool.jsonl");
+        let journal_path = dir.join("journal.jsonl");
+        let journal = Journal::open(&journal_path.to_string_lossy()).unwrap();
+        let mut reg = MultiTailRegistry::default();
+
+        write_spool_lines(
+            &spool_path,
+            &[spool_line(1, 1_000, "prompt", "ses_empty_a")],
+        );
+        let first = ingest_opencode_spool_at(&spool_path, &journal, &mut reg);
+        assert_eq!(first.errors, 0);
+        append_spool_lines(
+            &spool_path,
+            &[spool_line(2, 1_001, "prompt", "ses_empty_tail")],
+        );
+        std::fs::rename(&spool_path, rotated_spool_path(&spool_path)).unwrap();
+        std::fs::write(&spool_path, b"").unwrap();
+
+        let second = ingest_opencode_spool_at(&spool_path, &journal, &mut reg);
+        assert_eq!(second.errors, 0, "{second:?}");
+        assert_eq!(spool_session_activity_count(&journal, "ses_empty_tail"), 1);
+        assert_eq!(reg.opencode_spool_offset, 0);
+        assert!(reg.opencode_spool_stamp.is_none());
+
+        write_spool_lines(
+            &spool_path,
+            &[spool_line(3, 1_002, "prompt", "ses_empty_base")],
+        );
+        let third = ingest_opencode_spool_at(&spool_path, &journal, &mut reg);
+        assert_eq!(third.errors, 0, "{third:?}");
+        assert_eq!(third.events_duplicates, 0, "{third:?}");
+        assert_eq!(spool_session_activity_count(&journal, "ses_empty_base"), 1);
+        drop(reg);
+        drop(journal);
+    }
+
+    #[test]
+    fn spool_missing_base_with_mismatched_dot_one_preserves_cursor() {
+        let dir = TestDir::spool("missing-mismatch");
+        let spool_path = dir.join("spool.jsonl");
+        let journal_path = dir.join("journal.jsonl");
+        let journal = Journal::open(&journal_path.to_string_lossy()).unwrap();
+        let mut reg = MultiTailRegistry::default();
+
+        write_spool_lines(
+            &spool_path,
+            &[spool_line_padded(1, 1_000, "ses_missing_a", 200)],
+        );
+        let first = ingest_opencode_spool_at(&spool_path, &journal, &mut reg);
+        assert_eq!(first.errors, 0);
+        let old_offset = reg.opencode_spool_offset;
+        reg.active_adapters.clear();
+        std::fs::remove_file(&spool_path).unwrap();
+        write_spool_lines(
+            &rotated_spool_path(&spool_path),
+            &[spool_line_padded(50, 5_000, "ses_unrelated_missing", 400)],
+        );
+
+        let missing = ingest_opencode_spool_at(&spool_path, &journal, &mut reg);
+        assert_eq!(missing.errors, 0, "{missing:?}");
+        assert_eq!(reg.opencode_spool_offset, old_offset);
+        assert!(reg.opencode_spool_stamp.is_some());
+        assert!(
+            !reg.active_adapters.contains("opencode"),
+            "missing base with nothing drained must not mark adapter active"
+        );
+        assert!(!spool_has_session(&journal, "ses_unrelated_missing"));
+
+        write_spool_lines(
+            &spool_path,
+            &[spool_line(2, 1_001, "prompt", "ses_missing_b")],
+        );
+        let next = ingest_opencode_spool_at(&spool_path, &journal, &mut reg);
+        assert_eq!(next.errors, 0, "{next:?}");
+        assert_eq!(spool_session_activity_count(&journal, "ses_missing_b"), 1);
+        assert!(reg.active_adapters.contains("opencode"));
+        assert!(!spool_has_session(&journal, "ses_unrelated_missing"));
+        drop(reg);
+        drop(journal);
+    }
+
+    #[test]
+    fn spool_stale_dot_one_ignored_while_base_unchanged() {
+        let dir = TestDir::spool("stale-dot-one");
+        let spool_path = dir.join("spool.jsonl");
+        let journal_path = dir.join("journal.jsonl");
+        let journal = Journal::open(&journal_path.to_string_lossy()).unwrap();
+        let mut reg = MultiTailRegistry::default();
+
+        write_spool_lines(
+            &spool_path,
+            &[spool_line(1, 1_000, "prompt", "ses_stale_a")],
+        );
+        let first = ingest_opencode_spool_at(&spool_path, &journal, &mut reg);
+        assert_eq!(first.errors, 0);
+        assert!(reg.active_adapters.contains("opencode"));
+        reg.active_adapters.clear();
+        let old_offset = reg.opencode_spool_offset;
+        write_spool_lines(
+            &rotated_spool_path(&spool_path),
+            &[spool_line_exact_len(
+                50,
+                5_000,
+                "ses_stale_unrelated",
+                old_offset as usize,
+            )],
+        );
+
+        let second = ingest_opencode_spool_at(&spool_path, &journal, &mut reg);
+        assert_eq!(second.errors, 0, "{second:?}");
+        assert_eq!(second.events_parsed, 0);
+        assert!(
+            reg.active_adapters.contains("opencode"),
+            "no-op poll with an opened base still marks adapter active"
+        );
+        assert!(!spool_has_session(&journal, "ses_stale_unrelated"));
+
+        append_spool_lines(
+            &spool_path,
+            &[spool_line(2, 1_001, "prompt", "ses_stale_b")],
+        );
+        let third = ingest_opencode_spool_at(&spool_path, &journal, &mut reg);
+        assert_eq!(third.errors, 0, "{third:?}");
+        assert_eq!(third.events_duplicates, 0, "{third:?}");
+        assert_eq!(spool_session_activity_count(&journal, "ses_stale_b"), 1);
+        assert!(!spool_has_session(&journal, "ses_stale_unrelated"));
+        drop(reg);
+        drop(journal);
+    }
+
+    #[test]
+    fn spool_same_prefix_same_length_tail_rewrite_is_detected() {
+        let dir = TestDir::spool("same-prefix-tail");
+        let spool_path = dir.join("spool.jsonl");
+        let journal_path = dir.join("journal.jsonl");
+        let journal = Journal::open(&journal_path.to_string_lossy()).unwrap();
+        let mut reg = MultiTailRegistry::default();
+
+        let head = spool_line_padded(1, 1_000, "ses_tail_head", 4_500);
+        let tail_a = spool_line_padded(2, 1_001, "ses_tail_old", 100);
+        write_spool_lines(&spool_path, &[head.clone(), tail_a]);
+        let first = ingest_opencode_spool_at(&spool_path, &journal, &mut reg);
+        assert_eq!(first.errors, 0);
+        let old_len = std::fs::metadata(&spool_path).unwrap().len();
+        assert!(old_len > SPOOL_PREFIX_BYTES);
+        let prev_modified = reg
+            .opencode_spool_stamp
+            .as_ref()
+            .unwrap()
+            .modified
+            .expect("stamp records modified time");
+
+        let tail_b = spool_line_padded(2, 1_001, "ses_tail_new", 100);
+        write_spool_lines(&spool_path, &[head, tail_b]);
+        assert_eq!(std::fs::metadata(&spool_path).unwrap().len(), old_len);
+        let bumped_modified = prev_modified + std::time::Duration::from_secs(5);
+        set_spool_mtime(&spool_path, bumped_modified);
+        assert_ne!(
+            reg.opencode_spool_stamp.as_ref().unwrap().modified,
+            std::fs::metadata(&spool_path).unwrap().modified().ok()
+        );
+
+        let second = ingest_opencode_spool_at(&spool_path, &journal, &mut reg);
+        assert_eq!(second.errors, 0, "{second:?}");
+        assert_eq!(spool_session_activity_count(&journal, "ses_tail_new"), 1);
+        assert_eq!(
+            reg.opencode_spool_offset,
+            std::fs::metadata(&spool_path).unwrap().len()
+        );
+        drop(reg);
+        drop(journal);
+    }
+
+    #[test]
+    fn spool_normal_append_with_changed_modified_advances_without_reset() {
+        let dir = TestDir::spool("normal-append-mtime");
+        let spool_path = dir.join("spool.jsonl");
+        let journal_path = dir.join("journal.jsonl");
+        let journal = Journal::open(&journal_path.to_string_lossy()).unwrap();
+        let mut reg = MultiTailRegistry::default();
+
+        write_spool_lines(
+            &spool_path,
+            &[spool_line(1, 1_000, "prompt", "ses_append_a")],
+        );
+        let first = ingest_opencode_spool_at(&spool_path, &journal, &mut reg);
+        assert_eq!(first.errors, 0);
+        let old_offset = reg.opencode_spool_offset;
+        let old_len = std::fs::metadata(&spool_path).unwrap().len();
+        assert_eq!(old_offset, old_len);
+        let prev_modified = reg
+            .opencode_spool_stamp
+            .as_ref()
+            .unwrap()
+            .modified
+            .expect("stamp records modified time");
+
+        append_spool_lines(
+            &spool_path,
+            &[spool_line(2, 1_001, "prompt", "ses_append_b")],
+        );
+        let new_len = std::fs::metadata(&spool_path).unwrap().len();
+        assert!(new_len > old_len);
+        let bumped_modified = prev_modified + std::time::Duration::from_secs(5);
+        set_spool_mtime(&spool_path, bumped_modified);
+
+        let second = ingest_opencode_spool_at(&spool_path, &journal, &mut reg);
+        assert_eq!(second.errors, 0, "{second:?}");
+        assert_eq!(second.events_duplicates, 0, "{second:?}");
+        assert_eq!(spool_session_activity_count(&journal, "ses_append_a"), 1);
+        assert_eq!(spool_session_activity_count(&journal, "ses_append_b"), 1);
+        assert!(
+            reg.opencode_spool_offset > old_offset,
+            "normal append must advance cursor, not reset to 0"
+        );
+        assert_eq!(reg.opencode_spool_offset, new_len);
+        let stamp = reg.opencode_spool_stamp.as_ref().unwrap();
+        assert_eq!(stamp.observed_len, new_len);
+        assert_ne!(stamp.modified, Some(prev_modified));
+        drop(reg);
+        drop(journal);
+    }
+
+    #[test]
+    fn spool_rotated_read_error_increments_errors_and_preserves_unread_offset() {
+        let dir = TestDir::spool("rotated-read-error");
+        let rotated_path = dir.join("spool.jsonl.1");
+        let journal_path = dir.join("journal.jsonl");
+        let journal = Journal::open(&journal_path.to_string_lossy()).unwrap();
+        let mut reg = MultiTailRegistry::default();
+
+        let line1 = spool_line(1, 1_000, "prompt", "ses_err_a");
+        let line2 = spool_line(2, 1_001, "prompt", "ses_err_b");
+        write_spool_lines(&rotated_path, &[line1.clone(), line2]);
+        let line1_bytes = line1.len() as u64 + 1;
+        let reader = FailingSpoolReader {
+            inner: File::open(&rotated_path).unwrap(),
+            remaining: line1_bytes as usize,
+        };
+        let mut stats = empty_spool_stats(now_iso());
+        let mut sids = HashSet::new();
+        let io_error = drain_spool_file(
+            reader,
+            0,
+            "test-sref",
+            &journal,
+            &mut reg,
+            &mut stats,
+            &mut sids,
+        );
+        assert!(io_error);
+        assert_eq!(stats.errors, 1, "{stats:?}");
+        assert_eq!(reg.opencode_spool_offset, line1_bytes);
+        assert_eq!(spool_session_activity_count(&journal, "ses_err_a"), 1);
+        assert!(!spool_has_session(&journal, "ses_err_b"));
+        drop(reg);
+        drop(journal);
+    }
+
+    #[test]
+    fn spool_rotated_read_errors_retry_indefinitely_and_drain_when_readable() {
+        let dir = TestDir::spool("rotated-error-retry");
+        let rotated_path = dir.join("spool.jsonl.1");
+        let journal_path = dir.join("journal.jsonl");
+        let journal = Journal::open(&journal_path.to_string_lossy()).unwrap();
+        let mut reg = MultiTailRegistry::default();
+
+        let first = spool_line(1, 1_000, "prompt", "ses_retry_a");
+        let second = spool_line(2, 1_001, "prompt", "ses_retry_b");
+        write_spool_lines(&rotated_path, &[first, second]);
+        let len = std::fs::metadata(&rotated_path).unwrap().len();
+        let refreshed = stamp_spool_file(&mut File::open(&rotated_path).unwrap(), len).unwrap();
+        let mut stats = empty_spool_stats(now_iso());
+        let mut sids = HashSet::new();
+
+        // More failures than the old 3-error cap must never skip the unread tail.
+        for attempt in 1..=10 {
+            let reader = FailingSpoolReader {
+                inner: File::open(&rotated_path).unwrap(),
+                remaining: 0,
+            };
+            let proceed = drain_rotated_tail(
+                reader,
+                refreshed.clone(),
+                "test-sref",
+                &journal,
+                &mut reg,
+                &mut stats,
+                &mut sids,
+            );
+            assert!(!proceed, "attempt {attempt} must fail closed");
+            assert_eq!(stats.errors, attempt, "{stats:?}");
+            assert_eq!(reg.opencode_spool_offset, 0);
+            assert_eq!(reg.opencode_spool_stamp.as_ref(), Some(&refreshed));
+            assert!(!spool_has_session(&journal, "ses_retry_a"));
+            assert!(!spool_has_session(&journal, "ses_retry_b"));
+        }
+
+        // Once the transient read error clears, the remaining tail is consumed.
+        let proceed = drain_rotated_tail(
+            File::open(&rotated_path).unwrap(),
+            refreshed.clone(),
+            "test-sref",
+            &journal,
+            &mut reg,
+            &mut stats,
+            &mut sids,
+        );
+        assert!(proceed);
+        assert_eq!(reg.opencode_spool_offset, len);
+        assert_eq!(reg.opencode_spool_stamp.as_ref(), Some(&refreshed));
+        assert_eq!(spool_session_activity_count(&journal, "ses_retry_b"), 1);
+        drop(reg);
+        drop(journal);
+    }
+
+    #[test]
+    fn spool_rotation_drains_tail_appended_concurrently_before_rename() {
+        let dir = TestDir::spool("rotate-concurrent");
+        let spool_path = dir.join("spool.jsonl");
+        let journal_path = dir.join("journal.jsonl");
+        let journal = Journal::open(&journal_path.to_string_lossy()).unwrap();
+        let mut reg = MultiTailRegistry::default();
+
+        write_spool_lines(
+            &spool_path,
+            &[
+                spool_line(1, 1_000, "prompt", "ses_conc_a1"),
+                spool_line(2, 1_001, "prompt", "ses_conc_a2"),
+            ],
+        );
+        let first = ingest_opencode_spool_at(&spool_path, &journal, &mut reg);
+        assert_eq!(first.errors, 0);
+        let old_offset = reg.opencode_spool_offset;
+        assert!(old_offset > 0);
+
+        // Writer finishes appending just before the rotation rename.
+        append_spool_lines(
+            &spool_path,
+            &[spool_line(3, 1_002, "prompt", "ses_conc_tail")],
+        );
+        std::fs::rename(&spool_path, rotated_spool_path(&spool_path)).unwrap();
+        let new_base = spool_line_padded(4, 1_003, "ses_conc_base", 600);
+        write_spool_lines(&spool_path, &[new_base]);
+        assert!(std::fs::metadata(&spool_path).unwrap().len() > old_offset);
+
+        let second = ingest_opencode_spool_at(&spool_path, &journal, &mut reg);
+        assert_eq!(second.errors, 0, "{second:?}");
+        assert_eq!(spool_session_activity_count(&journal, "ses_conc_tail"), 1);
+        assert_eq!(spool_session_activity_count(&journal, "ses_conc_base"), 1);
+        let evs = journal.all_events().unwrap();
+        let tail_pos = evs
+            .iter()
+            .position(|e| e.session_id == "ses_conc_tail")
+            .unwrap();
+        let base_pos = evs
+            .iter()
+            .position(|e| e.session_id == "ses_conc_base")
+            .unwrap();
+        assert!(tail_pos < base_pos);
+        assert_eq!(
+            reg.opencode_spool_offset,
+            std::fs::metadata(&spool_path).unwrap().len()
+        );
+        drop(reg);
+        drop(journal);
+    }
+
+    #[test]
+    fn spool_ingest_bounds_lines_respects_cutoff_and_recovers_partial_tail() {
+        let dir = TestDir::spool("unit");
+        let spool_path = dir.join("spool.jsonl");
+        let journal_path = dir.join("journal.jsonl");
 
         let line = |seq: u64, at: i64, kind: &str, sid: &str, title: &str| -> String {
             json!({
@@ -3738,7 +4843,7 @@ mod tests {
 
         let journal = Journal::open(&journal_path.to_string_lossy()).unwrap();
         let mut reg = MultiTailRegistry::default();
-        let stats = ingest_opencode_spool(&journal, &mut reg);
+        let stats = ingest_opencode_spool_at(&spool_path, &journal, &mut reg);
         assert!(
             stats.errors >= 2,
             "expected invalid+oversize errors: {stats:?}"
@@ -3758,7 +4863,7 @@ mod tests {
             f.write_all(b"\n").unwrap();
             f.flush().unwrap();
         }
-        let _ = ingest_opencode_spool(&journal, &mut reg);
+        let _ = ingest_opencode_spool_at(&spool_path, &journal, &mut reg);
         assert_eq!(
             reg.opencode_spool_offset,
             before_partial_len + partial.len() as u64 + 1
@@ -3782,7 +4887,7 @@ mod tests {
         let reopened = Journal::open(&journal_path.to_string_lossy()).unwrap();
         assert!(reopened.dismissed_cutoff_ms("ses_cut") >= cutoff);
         let mut reg2 = MultiTailRegistry::default();
-        let _ = ingest_opencode_spool(&reopened, &mut reg2);
+        let _ = ingest_opencode_spool_at(&spool_path, &reopened, &mut reg2);
         let evs2 = reopened.all_events().unwrap();
         let cut_events2: Vec<&EventEnvelope> =
             evs2.iter().filter(|e| e.session_id == "ses_cut").collect();
@@ -3795,23 +4900,17 @@ mod tests {
             e.event_type == "session.activity_observed" && e.observed_at.as_str() > "2020"
         }));
 
-        match prev_spool {
-            Some(v) => std::env::set_var("AWR_OPENCODE_SPOOL", v),
-            None => std::env::remove_var("AWR_OPENCODE_SPOOL"),
-        }
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(reg2);
+        drop(reg);
+        drop(reopened);
+        drop(journal);
     }
 
     #[cfg(feature = "sqlite")]
-    fn cold_test_dir(tag: &str) -> PathBuf {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let dir =
-            std::env::temp_dir().join(format!("awr-cold-{tag}-{}-{nanos}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    impl TestDir {
+        fn cold(tag: &str) -> Self {
+            Self::create("awr-cold", tag)
+        }
     }
 
     #[cfg(feature = "sqlite")]
@@ -3910,8 +5009,9 @@ mod tests {
     #[cfg(feature = "sqlite")]
     #[test]
     fn cold_empty_journal_backfills_three_most_recent_historical_sessions() {
+        let _meta_guard = crate::lock_opencode_meta_tests();
         for schema in ["v2", "legacy"] {
-            let dir = cold_test_dir(&format!("backfill-{schema}"));
+            let dir = TestDir::cold(&format!("backfill-{schema}"));
             let db_path = dir.join("opencode.db");
             let now_ms = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -4012,16 +5112,15 @@ mod tests {
                 after_backfilled, expected,
                 "{schema}: second ingest must not backfill more sessions"
             );
-
-            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 
     #[cfg(feature = "sqlite")]
     #[test]
     fn cold_backfill_never_resurrects_cleared_or_non_empty_history() {
+        let _meta_guard = crate::lock_opencode_meta_tests();
         for mode in ["non_empty", "cleared"] {
-            let dir = cold_test_dir(&format!("no-resurrect-{mode}"));
+            let dir = TestDir::cold(&format!("no-resurrect-{mode}"));
             let db_path = dir.join("opencode.db");
             let now_ms = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -4057,8 +5156,6 @@ mod tests {
                 .filter(|e| e.session_id.starts_with(&format!("ses_cold_{mode}_")))
                 .count();
             assert_eq!(resurrected, 0, "{mode}: history must not be resurrected");
-
-            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 
@@ -4066,7 +5163,7 @@ mod tests {
     #[test]
     fn cold_backfill_respects_per_session_dismiss_cutoff() {
         for (journal_file, tag) in [("journal.jsonl", "jsonl"), ("journal.sqlite", "sqlite")] {
-            let dir = cold_test_dir(&format!("dismiss-cutoff-{tag}"));
+            let dir = TestDir::cold(&format!("dismiss-cutoff-{tag}"));
             let db_path = dir.join("opencode.db");
             let now_ms = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -4129,8 +5226,533 @@ mod tests {
                 backfilled.is_empty(),
                 "{tag}: dismissed history must not resurrect any sessions: {backfilled:?}"
             );
+        }
+    }
 
-            let _ = std::fs::remove_dir_all(&dir);
+    #[test]
+    fn h6_spool_failed_then_clean_idle_clears_stale_failure_and_live_meta_preserves_agent_says() {
+        let _meta_guard = crate::lock_opencode_meta_tests();
+        let dir = TestDir::spool("h6-clean-idle");
+        let spool = dir.join("events.jsonl");
+        let journal = Journal::open(&dir.join("journal.jsonl").to_string_lossy()).unwrap();
+        let sid = "ses_h6_spool_clean_idle";
+        let base_at = 1_797_415_200_000i64;
+        let lines = [
+            json!({"v":1,"boot":1,"seq":1,"at":base_at,"type":"prompt","sessionID":sid,"title":"H6 clean"}),
+            json!({"v":1,"boot":1,"seq":2,"at":base_at + 100,"type":"tool_after","sessionID":sid,"tool":"bash","status":"completed","command":"echo hi","outputTail":["line 1","line 2"]}),
+            json!({"v":1,"boot":1,"seq":3,"at":base_at + 200,"type":"failed","sessionID":sid,"error":"boom old error"}),
+            json!({"v":1,"boot":1,"seq":4,"at":base_at + 300,"type":"text_end","sessionID":sid,"agentSays":"Final reply text."}),
+            json!({"v":1,"boot":1,"seq":5,"at":base_at + 400,"type":"idle","sessionID":sid,"outcome":"succeeded","outputTail":["stray tail"]}),
+        ];
+        std::fs::write(
+            &spool,
+            lines
+                .iter()
+                .map(|v| v.to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
+        )
+        .unwrap();
+
+        let mut reg = MultiTailRegistry::default();
+        let _ = ingest_opencode_spool_at(&spool, &journal, &mut reg);
+
+        {
+            let map = crate::opencode_meta_map().lock().unwrap();
+            let m = map.get(sid).unwrap();
+            assert_eq!(m.failure_summary, None);
+            assert_eq!(m.sub_state, None);
+            assert_eq!(m.live_output_tail, None);
+            assert_eq!(m.current_action_label, None);
+            assert_eq!(m.current_action_detail, None);
+            assert_eq!(m.agent_says.as_deref(), Some("Final reply text."));
+        }
+
+        let proj = journal.cached_projection(sid).unwrap().unwrap();
+        assert_eq!(proj.lifecycle, "finished_reported");
+        assert_eq!(proj.sub_state, None);
+        assert_eq!(proj.failure_summary, None);
+
+        let mut dto = crate::projection_to_dto(&proj);
+        crate::apply_opencode_meta_to_receipt(&mut dto);
+        assert_eq!(dto.sub_state, None);
+        assert_eq!(dto.failure_summary, None);
+        assert_eq!(dto.live_output_tail, None);
+        assert_eq!(dto.current_action_label, None);
+        assert_eq!(dto.agent_says.as_deref(), Some("Final reply text."));
+    }
+
+    #[test]
+    fn h6_spool_failed_then_interrupted_clears_failure_keeps_interrupted() {
+        let _meta_guard = crate::lock_opencode_meta_tests();
+        let dir = TestDir::spool("h6-interrupted");
+        let spool = dir.join("events.jsonl");
+        let journal = Journal::open(&dir.join("journal.jsonl").to_string_lossy()).unwrap();
+        let sid = "ses_h6_spool_interrupted";
+        let base_at = 1_797_415_210_000i64;
+        let lines = [
+            json!({"v":1,"boot":1,"seq":1,"at":base_at,"type":"tool_after","sessionID":sid,"tool":"bash","status":"error","outputTail":["err line"]}),
+            json!({"v":1,"boot":1,"seq":2,"at":base_at + 100,"type":"failed","sessionID":sid,"error":"rate limited"}),
+            json!({"v":1,"boot":1,"seq":3,"at":base_at + 200,"type":"idle","sessionID":sid,"outcome":"interrupted"}),
+        ];
+        std::fs::write(
+            &spool,
+            lines
+                .iter()
+                .map(|v| v.to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
+        )
+        .unwrap();
+
+        let mut reg = MultiTailRegistry::default();
+        let _ = ingest_opencode_spool_at(&spool, &journal, &mut reg);
+
+        {
+            let map = crate::opencode_meta_map().lock().unwrap();
+            let m = map.get(sid).unwrap();
+            assert_eq!(m.failure_summary, None);
+            assert_eq!(m.sub_state.as_deref(), Some("interrupted"));
+            assert_eq!(m.live_output_tail, None);
+        }
+
+        let proj = journal.cached_projection(sid).unwrap().unwrap();
+        assert_eq!(proj.lifecycle, "finished_reported");
+        assert_eq!(proj.sub_state.as_deref(), Some("interrupted"));
+        assert_eq!(proj.failure_summary, None);
+    }
+
+    #[test]
+    fn h6_spool_failed_then_resume_and_messageless_failure_clear_stale_summary() {
+        let _meta_guard = crate::lock_opencode_meta_tests();
+        let dir = TestDir::spool("h6-resume");
+        let spool = dir.join("events.jsonl");
+        let journal = Journal::open(&dir.join("journal.jsonl").to_string_lossy()).unwrap();
+        let sid_prompt = "ses_h6_spool_resume_prompt";
+        let sid_act = "ses_h6_spool_resume_activity";
+        let sid_retry = "ses_h6_spool_resume_retry";
+        let sid_compact = "ses_h6_spool_resume_compact";
+        let sid_nomsg = "ses_h6_spool_failed_nomsg";
+        let base_at = 1_797_415_220_000i64;
+        let lines = [
+            json!({"v":1,"boot":1,"seq":1,"at":base_at,"type":"failed","sessionID":sid_prompt,"error":"old fail 1"}),
+            json!({"v":1,"boot":1,"seq":2,"at":base_at + 100,"type":"prompt","sessionID":sid_prompt}),
+            json!({"v":1,"boot":1,"seq":3,"at":base_at,"type":"failed","sessionID":sid_act,"error":"old fail 2"}),
+            json!({"v":1,"boot":1,"seq":4,"at":base_at + 100,"type":"activity","sessionID":sid_act}),
+            json!({"v":1,"boot":1,"seq":5,"at":base_at,"type":"failed","sessionID":sid_retry,"error":"old fail 3"}),
+            json!({"v":1,"boot":1,"seq":6,"at":base_at + 100,"type":"retrying","sessionID":sid_retry}),
+            json!({"v":1,"boot":1,"seq":7,"at":base_at,"type":"failed","sessionID":sid_compact,"error":"old fail 4"}),
+            json!({"v":1,"boot":1,"seq":8,"at":base_at + 100,"type":"compacting","sessionID":sid_compact}),
+            json!({"v":1,"boot":1,"seq":9,"at":base_at,"type":"failed","sessionID":sid_nomsg,"error":"old fail 5"}),
+            json!({"v":1,"boot":1,"seq":10,"at":base_at + 100,"type":"failed","sessionID":sid_nomsg}),
+        ];
+        std::fs::write(
+            &spool,
+            lines
+                .iter()
+                .map(|v| v.to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
+        )
+        .unwrap();
+
+        let mut reg = MultiTailRegistry::default();
+        let _ = ingest_opencode_spool_at(&spool, &journal, &mut reg);
+
+        {
+            let map = crate::opencode_meta_map().lock().unwrap();
+            for sid in [sid_prompt, sid_act, sid_retry, sid_compact, sid_nomsg] {
+                let m = map.get(sid).unwrap();
+                assert_eq!(
+                    m.failure_summary, None,
+                    "{sid} failure_summary must be cleared"
+                );
+            }
+            assert_eq!(
+                map.get(sid_retry).unwrap().sub_state.as_deref(),
+                Some("retrying")
+            );
+            assert_eq!(
+                map.get(sid_compact).unwrap().sub_state.as_deref(),
+                Some("compacting")
+            );
+            assert_eq!(
+                map.get(sid_nomsg).unwrap().sub_state.as_deref(),
+                Some("failed")
+            );
+        }
+
+        // Direct enrich_opencode_meta_from_spool message-less session_error must not carry over stale error.
+        let sid_direct = "ses_h6_direct_session_error";
+        enrich_opencode_meta_from_spool(
+            sid_direct,
+            "failed",
+            &json!({"error": "old direct boom"}),
+            "2026-12-16T10:00:00Z",
+        );
+        enrich_opencode_meta_from_spool(
+            sid_direct,
+            "session_error",
+            &json!({}),
+            "2026-12-16T10:00:01Z",
+        );
+        {
+            let map = crate::opencode_meta_map().lock().unwrap();
+            let m = map.get(sid_direct).unwrap();
+            assert_eq!(m.sub_state.as_deref(), Some("failed"));
+            assert_eq!(m.failure_summary, None);
+        }
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn h6_db_v2_transitions_clear_stale_failure_and_live_tail() {
+        let _meta_guard = crate::lock_opencode_meta_tests();
+        let dir = TestDir::cold("h6-db-v2");
+        let db_path = dir.join("opencode.db");
+        let journal = Journal::open(&dir.join("journal.jsonl").to_string_lossy()).unwrap();
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+
+        let sid_ok = "ses_h6_v2_ok";
+        let sid_fail = "ses_h6_v2_fail";
+        let sid_reactivate = "ses_h6_v2_reactivate";
+        let sid_poll = "ses_h6_v2_active_poll";
+
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT, title TEXT, version TEXT, time_created INTEGER, time_updated INTEGER, time_busy INTEGER, time_idle INTEGER, idle_outcome TEXT, time_archived INTEGER, time_compacting INTEGER, parent_id TEXT, model TEXT, tokens_input INTEGER, tokens_output INTEGER);",
+        )
+        .unwrap();
+
+        let insert_row = |id: &str,
+                          busy: Option<i64>,
+                          idle: Option<i64>,
+                          outcome: Option<&str>,
+                          upd: i64| {
+            conn.execute(
+                "INSERT INTO session_v2 (id, directory, title, version, time_created, time_updated, time_busy, time_idle, idle_outcome, time_archived, time_compacting, parent_id, model, tokens_input, tokens_output) VALUES (?1, 'C:\\tmp\\h6', ?1, '1.2.3', ?2, ?3, ?4, ?5, ?6, NULL, NULL, NULL, 'test/model', 10, 5)",
+                rusqlite::params![id, now_ms - 60_000, upd, busy, idle, outcome],
+            )
+            .unwrap();
+        };
+
+        // Seed stale failed metadata for all four sessions.
+        {
+            let mut map = crate::opencode_meta_map().lock().unwrap();
+            for (sid, keep_active_tail) in [
+                (sid_ok, false),
+                (sid_fail, false),
+                (sid_reactivate, false),
+                (sid_poll, true),
+            ] {
+                let m = map.entry(sid.to_string()).or_default();
+                m.failure_summary = Some("stale boom".to_string());
+                m.sub_state = Some("failed".to_string());
+                m.live_output_tail = Some(vec!["tail line".to_string()]);
+                m.agent_says = Some("keep me".to_string());
+                if keep_active_tail {
+                    m.failure_summary = None;
+                    m.sub_state = None;
+                }
+            }
+        }
+
+        // Seed journal so sid_reactivate starts as finished_reported and sid_poll starts as active.
+        let _ = journal.append_envelopes(&[
+            make_generic_envelope(
+                "opencode",
+                "plugin_spool",
+                "s",
+                sid_reactivate,
+                None,
+                1,
+                "h6_react_1",
+                &epoch_to_iso_ms(now_ms - 10_000),
+                Some(epoch_to_iso_ms(now_ms - 10_000)),
+                "P",
+                "session.finished_reported",
+                json!({"failed": true, "error": "prior boom"}),
+            ),
+            make_generic_envelope(
+                "opencode",
+                "plugin_spool",
+                "s",
+                sid_poll,
+                None,
+                1,
+                "h6_poll_1",
+                &epoch_to_iso_ms(now_ms - 10_000),
+                Some(epoch_to_iso_ms(now_ms - 10_000)),
+                "P",
+                "session.activity_observed",
+                json!({}),
+            ),
+        ]);
+
+        insert_row(
+            sid_ok,
+            Some(now_ms - 5_000),
+            Some(now_ms - 2_000),
+            Some("succeeded"),
+            now_ms - 2_000,
+        );
+        insert_row(
+            sid_fail,
+            Some(now_ms - 5_000),
+            Some(now_ms - 2_000),
+            Some("failed"),
+            now_ms - 2_000,
+        );
+        insert_row(
+            sid_reactivate,
+            Some(now_ms - 1_000),
+            Some(now_ms - 5_000),
+            Some("failed"),
+            now_ms - 1_000,
+        );
+        insert_row(sid_poll, Some(now_ms - 2_000), None, None, now_ms - 2_000);
+        drop(conn);
+
+        let mut reg = MultiTailRegistry {
+            opencode_db_min_ms: now_ms - 30_000,
+            ..Default::default()
+        };
+        let db_key = db_path.to_string_lossy().into_owned();
+        // Pre-seed cursor for sid_poll so the poll is unchanged (state_cursor <= prev_cursor).
+        reg.opencode_cursors
+            .insert(format!("{db_key}::v2::{sid_poll}"), now_ms - 2_000);
+
+        let _ = ingest_opencode_dbs(&journal, &[db_key], &mut reg);
+
+        let map = crate::opencode_meta_map().lock().unwrap();
+        let m_ok = map.get(sid_ok).unwrap();
+        assert_eq!(m_ok.failure_summary, None);
+        assert_eq!(m_ok.sub_state, None);
+        assert_eq!(m_ok.live_output_tail, None);
+        assert_eq!(m_ok.agent_says.as_deref(), Some("keep me"));
+
+        let m_fail = map.get(sid_fail).unwrap();
+        assert_eq!(m_fail.failure_summary, None);
+        assert_eq!(m_fail.sub_state.as_deref(), Some("failed"));
+        assert_eq!(m_fail.live_output_tail, None);
+
+        let m_re = map.get(sid_reactivate).unwrap();
+        assert_eq!(m_re.failure_summary, None);
+        assert_eq!(m_re.sub_state, None);
+        assert_eq!(m_re.live_output_tail, None);
+
+        let m_poll = map.get(sid_poll).unwrap();
+        assert_eq!(m_poll.live_output_tail, Some(vec!["tail line".to_string()]));
+
+        drop(map);
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn h6_db_v2_reactivation_with_compacting_clears_stale_state() {
+        let _meta_guard = crate::lock_opencode_meta_tests();
+        let dir = TestDir::cold("h6-db-v2-react-compact");
+        let db_path = dir.join("opencode.db");
+        let journal = Journal::open(&dir.join("journal.jsonl").to_string_lossy()).unwrap();
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let sid = "ses_h6_v2_react_compact";
+
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT, title TEXT, version TEXT, time_created INTEGER, time_updated INTEGER, time_busy INTEGER, time_idle INTEGER, idle_outcome TEXT, time_archived INTEGER, time_compacting INTEGER, parent_id TEXT, model TEXT, tokens_input INTEGER, tokens_output INTEGER);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_v2 (id, directory, title, version, time_created, time_updated, time_busy, time_idle, idle_outcome, time_archived, time_compacting, parent_id, model, tokens_input, tokens_output) VALUES (?1, 'C:\\tmp\\h6', ?1, '1.2.3', ?2, ?3, ?4, ?5, 'failed', NULL, ?6, NULL, 'test/model', 10, 5)",
+            rusqlite::params![
+                sid,
+                now_ms - 60_000,
+                now_ms - 1_000,
+                now_ms - 1_000,
+                now_ms - 5_000,
+                now_ms - 1_000
+            ],
+        )
+        .unwrap();
+        drop(conn);
+
+        {
+            let mut map = crate::opencode_meta_map().lock().unwrap();
+            let m = map.entry(sid.to_string()).or_default();
+            m.waiting_kind = Some("permission".to_string());
+            m.waiting_detail = Some("stale approval".to_string());
+            m.failure_summary = Some("stale boom".to_string());
+            m.sub_state = Some("failed".to_string());
+            m.live_output_tail = Some(vec!["stale tail".to_string()]);
+            m.current_action_label = Some("Running".to_string());
+            m.current_action_detail = Some("old".to_string());
+        }
+
+        let _ = journal.append_envelopes(&[make_generic_envelope(
+            "opencode",
+            "plugin_spool",
+            "s",
+            sid,
+            None,
+            1,
+            "h6_rc_1",
+            &epoch_to_iso_ms(now_ms - 10_000),
+            Some(epoch_to_iso_ms(now_ms - 10_000)),
+            "P",
+            "session.finished_reported",
+            json!({"failed": true, "error": "prior boom"}),
+        )]);
+
+        let mut reg = MultiTailRegistry {
+            opencode_db_min_ms: now_ms - 30_000,
+            ..Default::default()
+        };
+        let _ = ingest_opencode_dbs(
+            &journal,
+            &[db_path.to_string_lossy().into_owned()],
+            &mut reg,
+        );
+
+        let map = crate::opencode_meta_map().lock().unwrap();
+        let m = map.get(sid).unwrap();
+        assert_eq!(m.waiting_kind, None);
+        assert_eq!(m.waiting_detail, None);
+        assert_eq!(m.failure_summary, None);
+        assert_eq!(m.live_output_tail, None);
+        assert_eq!(m.current_action_label, None);
+        assert_eq!(m.current_action_detail, None);
+        assert_eq!(m.sub_state.as_deref(), Some("compacting"));
+        drop(map);
+    }
+
+    #[test]
+    fn h6_spool_failed_then_waiting_and_tool_after_clear_stale_state() {
+        let _meta_guard = crate::lock_opencode_meta_tests();
+        let dir = TestDir::spool("h6-waiting-tool");
+        let spool = dir.join("events.jsonl");
+        let journal = Journal::open(&dir.join("journal.jsonl").to_string_lossy()).unwrap();
+        let sid_wait = "ses_h6_spool_failed_wait";
+        let sid_tool = "ses_h6_spool_failed_tool";
+        let base_at = 1_797_415_240_000i64;
+        let lines = [
+            json!({"v":1,"boot":1,"seq":1,"at":base_at,"type":"failed","sessionID":sid_wait,"error":"old wait fail","outputTail":["err tail"]}),
+            json!({"v":1,"boot":1,"seq":2,"at":base_at + 100,"type":"waiting","sessionID":sid_wait,"waitingKind":"permission","action":"run cargo test"}),
+            json!({"v":1,"boot":1,"seq":3,"at":base_at,"type":"failed","sessionID":sid_tool,"error":"old tool fail"}),
+            json!({"v":1,"boot":1,"seq":4,"at":base_at + 100,"type":"tool_after","sessionID":sid_tool,"tool":"bash","status":"completed","command":"echo ok"}),
+        ];
+        std::fs::write(
+            &spool,
+            lines
+                .iter()
+                .map(|v| v.to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
+        )
+        .unwrap();
+
+        let mut reg = MultiTailRegistry::default();
+        let _ = ingest_opencode_spool_at(&spool, &journal, &mut reg);
+
+        {
+            let map = crate::opencode_meta_map().lock().unwrap();
+            let mw = map.get(sid_wait).unwrap();
+            assert_eq!(mw.failure_summary, None);
+            assert_eq!(mw.sub_state, None);
+            assert_eq!(mw.live_output_tail, None);
+            let mt = map.get(sid_tool).unwrap();
+            assert_eq!(mt.failure_summary, None);
+            assert_eq!(mt.sub_state, None);
+        }
+
+        let proj_w = journal.cached_projection(sid_wait).unwrap().unwrap();
+        assert_eq!(proj_w.lifecycle, "waiting_reported");
+        let mut dto_w = crate::projection_to_dto(&proj_w);
+        crate::apply_opencode_meta_to_receipt(&mut dto_w);
+        assert_eq!(dto_w.failure_summary, None);
+        assert_eq!(dto_w.sub_state, None);
+        assert_eq!(dto_w.live_output_tail, None);
+
+        // Direct enrich_opencode_meta_from_spool checks for session_error tail & failed -> waiting.
+        let sid_dir = "ses_h6_direct_fail_wait";
+        enrich_opencode_meta_from_spool(
+            sid_dir,
+            "session_error",
+            &json!({"message": "boom", "outputTail": ["stray err tail"]}),
+            "2026-12-16T10:00:00Z",
+        );
+        {
+            let map = crate::opencode_meta_map().lock().unwrap();
+            let m = map.get(sid_dir).unwrap();
+            assert_eq!(m.live_output_tail, None);
+            assert_eq!(m.sub_state.as_deref(), Some("failed"));
+            assert_eq!(m.failure_summary.as_deref(), Some("boom"));
+        }
+        enrich_opencode_meta_from_spool(
+            sid_dir,
+            "waiting",
+            &json!({"waitingKind": "question", "detail": "Proceed?"}),
+            "2026-12-16T10:00:01Z",
+        );
+        {
+            let map = crate::opencode_meta_map().lock().unwrap();
+            let m = map.get(sid_dir).unwrap();
+            assert_eq!(m.failure_summary, None);
+            assert_eq!(m.sub_state, None);
+            assert_eq!(m.live_output_tail, None);
+        }
+    }
+
+    #[test]
+    fn h6_out_of_order_late_failed_does_not_leak_onto_active_or_waiting() {
+        let _meta_guard = crate::lock_opencode_meta_tests();
+        let dir = TestDir::spool("h6-ooo-failed");
+        let spool = dir.join("events.jsonl");
+        let journal = Journal::open(&dir.join("journal.jsonl").to_string_lossy()).unwrap();
+        let sid_act = "ses_h6_ooo_active";
+        let sid_wait = "ses_h6_ooo_waiting";
+        let base_at = 1_797_415_260_000i64;
+        let lines = [
+            json!({"v":1,"boot":1,"seq":1,"at":base_at + 500,"type":"prompt","sessionID":sid_act,"title":"Active"}),
+            json!({"v":1,"boot":1,"seq":2,"at":base_at + 100,"type":"failed","sessionID":sid_act,"error":"late boom"}),
+            json!({"v":1,"boot":1,"seq":3,"at":base_at + 500,"type":"waiting","sessionID":sid_wait,"waitingKind":"permission","action":"approve?"}),
+            json!({"v":1,"boot":1,"seq":4,"at":base_at + 100,"type":"failed","sessionID":sid_wait,"error":"late wait boom"}),
+        ];
+        std::fs::write(
+            &spool,
+            lines
+                .iter()
+                .map(|v| v.to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
+        )
+        .unwrap();
+
+        let mut reg = MultiTailRegistry::default();
+        let _ = ingest_opencode_spool_at(&spool, &journal, &mut reg);
+
+        let (sums, _) = journal.cached_summaries_and_sources().unwrap();
+        for (sid, expected_lc) in [(sid_act, "active"), (sid_wait, "waiting_reported")] {
+            let proj = journal.cached_projection(sid).unwrap().unwrap();
+            assert_eq!(proj.lifecycle, expected_lc);
+            let mut dto = crate::projection_to_dto(&proj);
+            crate::apply_opencode_meta_to_receipt(&mut dto);
+            assert_eq!(dto.failure_summary, None, "{sid} receipt failure_summary");
+            assert_eq!(dto.sub_state, None, "{sid} receipt sub_state");
+
+            let mut sum = sums.iter().find(|s| s.session_id == sid).unwrap().clone();
+            crate::apply_opencode_meta_to_summary(&mut sum);
+            assert_eq!(sum.sub_state, None, "{sid} summary sub_state");
         }
     }
 }

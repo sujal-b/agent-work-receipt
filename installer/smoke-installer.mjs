@@ -2,6 +2,8 @@ import { spawn, spawnSync, execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   existsSync,
+  lstatSync,
+  mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
@@ -12,13 +14,61 @@ import {
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  APP_VERSION,
+  SURFACES,
+  SmokePreflightError,
+  activeInstallAfterUninstallCheck,
+  appKeyOwnership,
+  assertSmokePreflightClear,
+  diffSnapshots,
+  executePowerShell,
+  fingerprintUninstaller,
+  getRunValue,
+  installedComponentManifestsEqual,
+  lstatPresence,
+  postClose,
+  preflightSmoke,
+  probeSmokeSurfaces,
+  registryKeyExists,
+  registryValue,
+  runOwnedUninstall,
+  runPropertyExists,
+  shortcutTarget,
+  snapshotInstalledComponents,
+  snapshotPluginSiblings,
+  snapshotRealData,
+  uninstallKeyOwnership,
+  uninstallerFingerprintMatches,
+  uninstallKeySnapshotsEqual,
+  validateOwnership,
+} from "./smoke-guard.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const setupExe = path.join(here, "AgentWorkReceipt-Setup.exe");
 const pipeName = "agent-work-receipt-installer-smoke";
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-const tmpRoot = realpathSync.native(mkdtempSync(path.join(tmpdir(), "awr-installer-smoke-")));
+let preflight;
+try {
+  preflight = preflightSmoke();
+} catch (error) {
+  const message =
+    error instanceof SmokePreflightError
+      ? error.message
+      : `SMOKE_PREFLIGHT_REFUSED\nSMOKE_PREFLIGHT_UNVERIFIABLE ${error instanceof Error ? error.message : String(error)}`;
+  console.error(message);
+  process.exit(2);
+}
+
+let tmpRoot;
+try {
+  tmpRoot = realpathSync.native(mkdtempSync(path.join(tmpdir(), "awr-installer-smoke-")));
+} catch (error) {
+  preflight.lock.release();
+  throw error;
+}
+const childTemp = path.join(tmpRoot, "child-temp");
 const installDir = path.join(tmpRoot, "install");
 const fakeProfile = path.join(tmpRoot, "fake-profile");
 const isolatedHome = path.join(tmpRoot, "home");
@@ -37,12 +87,8 @@ const defaultShellLog = path.join(tmpRoot, "shell-default.log");
 const expandedShellLog = path.join(tmpRoot, "shell-expanded.log");
 const uninstallShellLog = path.join(tmpRoot, "shell-uninstall.log");
 
-const realDataDir = process.env.LOCALAPPDATA
-  ? path.join(process.env.LOCALAPPDATA, "AgentWorkReceipt")
-  : null;
-const realPluginPath = process.env.USERPROFILE
-  ? path.join(process.env.USERPROFILE, ".config", "opencode", "plugins", "awr-bridge.js")
-  : null;
+const realDataDir = preflight.realDataDir;
+const realPluginDir = preflight.realPluginDir;
 
 let failures = 0;
 const check = (label, cond, detail = "") => {
@@ -50,11 +96,8 @@ const check = (label, cond, detail = "") => {
   if (!cond) failures++;
 };
 
-function ps(script) {
-  return execFileSync("powershell", ["-NoProfile", "-Command", script], {
-    encoding: "utf8",
-    timeout: 60000,
-  });
+function childEnv(extra = {}) {
+  return { ...process.env, TEMP: childTemp, TMP: childTemp, ...extra };
 }
 function dirSize(dir) {
   let total = 0;
@@ -83,7 +126,7 @@ function pidAlive(pid) {
   }
 }
 function treeMembers(rootPid) {
-  const out = ps(
+  const out = executePowerShell(
     "Get-CimInstance Win32_Process | ForEach-Object { Write-Output ($_.ProcessId.ToString()+','+$_.ParentProcessId.ToString()+','+$_.Name) }",
   );
   const children = new Map();
@@ -110,10 +153,10 @@ function treeMembers(rootPid) {
   return members;
 }
 function procsUnderInstallDir() {
-  const esc = installDir.replace(/'/g, "''");
   try {
-    const out = ps(
-      `$target='${esc}'; Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($target) } | ForEach-Object { Write-Output ($_.ProcessId.ToString()+','+$_.Name+','+$_.ExecutablePath) }`,
+    const out = executePowerShell(
+      `$ErrorActionPreference = 'Stop'; Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($env:AWR_SMOKE_INSTALL_DIR) } | ForEach-Object { Write-Output ($_.ProcessId.ToString()+','+$_.Name+','+$_.ExecutablePath) }`,
+      { AWR_SMOKE_INSTALL_DIR: installDir },
     );
     return out
       .split(/\r?\n/)
@@ -123,26 +166,13 @@ function procsUnderInstallDir() {
     return [`<query failed: ${e.message}>`];
   }
 }
-function snapshotDir(dir) {
-  if (!dir || !existsSync(dir)) return { exists: false, entries: [] };
-  // The live app/OpenCode may legitimately append to these files while the
-  // smoke runs. Compare their presence (creation/deletion is still caught)
-  // but not their size/mtime so a real running session cannot flake the test.
-  const liveFiles = /^(journal\.sqlite(-wal|-shm)?|opencode-spool\.jsonl(\.\d+)?)$/;
-  return {
-    exists: true,
-    entries: readdirSync(dir)
-      .sort()
-      .map((name) => {
-        try {
-          const st = statSync(path.join(dir, name));
-          if (st.isFile() && liveFiles.test(name)) return `${name}:<live>`;
-          return `${name}:${st.size}:${st.mtimeMs}`;
-        } catch {
-          return `${name}:<stat failed>`;
-        }
-      }),
-  };
+function checkSnapshot(label, before, after) {
+  const differences = diffSnapshots(before, after);
+  check(
+    label,
+    differences.length === 0,
+    differences.length > 0 ? `diff=${JSON.stringify(differences)}` : "",
+  );
 }
 function tempProfileDirs() {
   const temp = process.env.TEMP || process.env.TMP;
@@ -160,7 +190,7 @@ async function waitFor(pred, timeoutMs, label) {
   console.log(`WAIT_TIMEOUT ${label}`);
   return false;
 }
-function runWait(exe, args, timeoutMs = 180000, env = process.env) {
+function runWait(exe, args, timeoutMs = 180000, env = childEnv()) {
   const r = spawnSync(exe, args, { encoding: "utf8", timeout: timeoutMs, env });
   return {
     status: r.status,
@@ -168,30 +198,6 @@ function runWait(exe, args, timeoutMs = 180000, env = process.env) {
     stderr: r.stderr ?? "",
     error: r.error ? String(r.error) : "",
   };
-}
-function shortcutTarget(linkPath) {
-  const esc = linkPath.replace(/'/g, "''");
-  try {
-    const out = ps(
-      `$ws = New-Object -ComObject WScript.Shell; $s = $ws.CreateShortcut('${esc}'); Write-Output $s.TargetPath`,
-    );
-    return out.trim().split(/\r?\n/).filter(Boolean).pop() ?? "";
-  } catch (e) {
-    return `<failed: ${e.message}>`;
-  }
-}
-function registryValue(name) {
-  const out = ps(
-    `$v = (Get-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\AgentWorkReceipt' -Name '${name}' -ErrorAction SilentlyContinue).${name}; if ($null -ne $v) { Write-Output $v }`,
-  );
-  return out.trim().split(/\r?\n/).filter(Boolean).pop() ?? "";
-}
-function postClose(hwnd) {
-  const out = ps(`
-    Add-Type -Namespace awrSmoke -Name U32 -MemberDefinition '[DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr h, uint msg, IntPtr w, IntPtr l);';
-    [awrSmoke.U32]::PostMessageW([IntPtr]${hwnd}, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null;
-    Write-Output "CLOSE_SENT"`);
-  return out.includes("CLOSE_SENT");
 }
 function logText(p) {
   try {
@@ -213,6 +219,8 @@ function isolateRuntimeEnv(env) {
   // and notch shell (including any auto-spawned daemon), matching
   // apps/daemon/smoke-opencode-spool.mjs. Inherited discovery knobs are
   // cleared so the real environment cannot redirect discovery.
+  env.TEMP = childTemp;
+  env.TMP = childTemp;
   env.USERPROFILE = isolatedHome;
   env.HOME = isolatedHome;
   env.LOCALAPPDATA = isolatedLocalAppData;
@@ -287,39 +295,220 @@ function hwndFrom(run) {
   return match ? Number(match[1]) : 0;
 }
 
-const desktopDir = ps("[Environment]::GetFolderPath('Desktop')").trim();
-const startMenuDir = path.join(
-  process.env.APPDATA,
-  "Microsoft",
-  "Windows",
-  "Start Menu",
-  "Programs",
-  "AgentWorkReceipt",
-);
-const desktopLink = path.join(desktopDir, "Agent Work Receipt.lnk");
-const startMenuLink = path.join(startMenuDir, "Agent Work Receipt.lnk");
-const helperLink = path.join(startMenuDir, "Install OpenCode Plugin.lnk");
-const uninstallLink = path.join(startMenuDir, "Uninstall Agent Work Receipt.lnk");
-const hkcuKey = "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\AgentWorkReceipt";
-const appKey = "HKCU:\\Software\\AgentWorkReceipt";
+const desktopDir = preflight.desktopDir;
+const startMenuDir = preflight.startMenuDir;
+const desktopLink = preflight.desktopLink;
+const startMenuLink = path.join(startMenuDir, SURFACES.startMenuLinkName);
+const helperLink = path.join(startMenuDir, SURFACES.helperLinkName);
+const uninstallLink = path.join(startMenuDir, SURFACES.uninstallLinkName);
+const hkcuKey = SURFACES.uninstallKey;
+const appKey = SURFACES.appKey;
 
 console.log(`setup=${setupExe}`);
 console.log(`tmpRoot=${tmpRoot}`);
 console.log(`installDir=${installDir}`);
 console.log(`desktopLink=${desktopLink}`);
 
-const realDataBefore = snapshotDir(realDataDir);
-const realPluginBefore =
-  realPluginPath && existsSync(realPluginPath)
-    ? { exists: true, bytes: fileSize(realPluginPath), sha256: sha256File(realPluginPath) }
-    : { exists: false };
-const tempProfileDirsBefore = tempProfileDirs();
-
+let realDataBefore;
+let realPluginBefore;
+let tempProfileDirsBefore;
 let daemonRun = null;
 let shellRun = null;
 let exitCode = 0;
+let phase = "preflight-complete";
+let activeInstall = null;
+
+function currentOwnership(install) {
+  const installStat = lstatSync(install.dir);
+  if (!installStat.isDirectory() || installStat.isSymbolicLink()) {
+    throw new Error("smoke install directory is absent, replaced, or not a real directory");
+  }
+  const uninstallerCurrent = fingerprintUninstaller(path.join(install.dir, "uninstall.exe"));
+  const componentCurrent = snapshotInstalledComponents(install.dir);
+  const uninstallKey = uninstallKeyOwnership();
+  const registrations = Object.fromEntries(
+    (uninstallKey.values ?? []).map((entry) => [entry.name, entry.value]),
+  );
+  const shortcut = (linkPath) => {
+    if (!lstatPresence(linkPath)) return null;
+    const target = shortcutTarget(linkPath);
+    if (!target || target.startsWith("<failed:")) {
+      throw new Error(`shortcut ownership is unverifiable: ${linkPath}`);
+    }
+    return target;
+  };
+  return validateOwnership({
+    installDir: install.dir,
+    shellExe: path.join(install.dir, "awr-notch.exe"),
+    uninstallExe: path.join(install.dir, "uninstall.exe"),
+    helperExe: path.join(install.dir, "install-opencode-plugin.cmd"),
+    registrations,
+    uninstallKey,
+    uninstallKeyBaseline: install.uninstallKeyBaseline,
+    appKey: appKeyOwnership(),
+    allowedPluginPaths: install.allowedPluginPaths,
+    uninstallerBaseline: install.uninstallerBaseline,
+    uninstallerCurrent,
+    componentBaseline: install.componentBaseline,
+    componentCurrent,
+    expectDesktop: install.expectDesktop,
+    expectRun: install.expectRun,
+    runPresent: runPropertyExists(),
+    runValue: getRunValue(),
+    shortcuts: {
+      desktop: shortcut(desktopLink),
+      startMenu: shortcut(startMenuLink),
+      helper: shortcut(helperLink),
+      uninstall: shortcut(uninstallLink),
+    },
+  });
+}
+
+function fixedStateConflicts() {
+  // Read-only and lock-free: covers uninstall/app/Run, Desktop/StartMenu,
+  // named awr processes anywhere, and both global notch window classes.
+  return probeSmokeSurfaces().issues.map((item) => `${item.code} ${item.surface}: ${item.detail}`);
+}
+function checkFixedStateClear(label) {
+  const conflicts = fixedStateConflicts();
+  check(label, conflicts.length === 0, conflicts.length > 0 ? JSON.stringify(conflicts) : "");
+}
+
+function validSmokePluginPaths(install) {
+  return (
+    Array.isArray(install.allowedPluginPaths) &&
+    install.allowedPluginPaths.every((candidate) => {
+      if (!path.isAbsolute(candidate)) return false;
+      const relative = path.relative(tmpRoot, path.resolve(candidate));
+      return (
+        relative !== "" &&
+        relative !== ".." &&
+        !relative.startsWith(`..${path.sep}`) &&
+        !path.isAbsolute(relative)
+      );
+    })
+  );
+}
+
+function runInstallerMutation(
+  kind,
+  install,
+  exe,
+  args,
+  env = childEnv(),
+  helperExpectation = null,
+) {
+  if (phase === "installing" || phase === "uninstalling" || phase === "helper-mutating") {
+    throw new Error(`SMOKE_MUTATION_REFUSED overlapping mutation in phase ${phase}`);
+  }
+  if (kind === "install") {
+    if (!validSmokePluginPaths(install)) {
+      throw new Error("SMOKE_MUTATION_REFUSED expected plugin path is outside tmpRoot");
+    }
+    // This is deliberately repeated after tmpRoot creation and immediately
+    // before the first (and every later) NSIS mutation.
+    assertSmokePreflightClear();
+    activeInstall = {
+      ...install,
+      uninstallerBaseline: null,
+      uninstallKeyBaseline: null,
+      componentBaseline: null,
+    };
+  } else if (kind === "uninstall" || kind === "helper") {
+    if (
+      !activeInstall ||
+      path.resolve(activeInstall.dir).toLowerCase() !== path.resolve(install.dir).toLowerCase() ||
+      !activeInstall.uninstallerBaseline ||
+      !activeInstall.uninstallKeyBaseline ||
+      !activeInstall.componentBaseline
+    ) {
+      throw new Error("SMOKE_CLEANUP_REFUSED missing post-install ownership baseline");
+    }
+    install = activeInstall;
+  } else {
+    throw new Error(`unknown installer mutation: ${kind}`);
+  }
+
+  phase =
+    kind === "install" ? "installing" : kind === "uninstall" ? "uninstalling" : "helper-mutating";
+  try {
+    const execute = () => runWait(exe, args, 180000, env);
+    const result =
+      kind !== "install"
+        ? runOwnedUninstall(() => {
+            const ownership = currentOwnership(install);
+            if (
+              ownership.ok &&
+              !uninstallKeySnapshotsEqual(install.uninstallKeyBaseline, uninstallKeyOwnership())
+            ) {
+              return { ok: false, issues: ["uninstall registry state changed before execution"] };
+            }
+            if (
+              ownership.ok &&
+              kind === "uninstall" &&
+              !installedComponentManifestsEqual(
+                install.componentBaseline,
+                snapshotInstalledComponents(install.dir),
+              )
+            ) {
+              return { ok: false, issues: ["installed components changed before execution"] };
+            }
+            if (
+              ownership.ok &&
+              kind === "uninstall" &&
+              !uninstallerFingerprintMatches(
+                install.uninstallerBaseline,
+                fingerprintUninstaller(path.join(install.dir, "uninstall.exe")),
+              )
+            ) {
+              return { ok: false, issues: ["uninstall.exe changed before execution"] };
+            }
+            return ownership;
+          }, execute)
+        : execute();
+    if (kind === "install" && result.status === 0) {
+      // Capture before any helper/runtime step can alter install state. Every
+      // later uninstaller invocation must match this digest and file identity.
+      activeInstall.uninstallerBaseline = fingerprintUninstaller(
+        path.join(activeInstall.dir, "uninstall.exe"),
+      );
+      activeInstall.uninstallKeyBaseline = uninstallKeyOwnership();
+      activeInstall.componentBaseline = snapshotInstalledComponents(activeInstall.dir);
+    }
+    if (kind === "helper" && result.status === 0) {
+      const app = appKeyOwnership();
+      const expectedPath = helperExpectation?.path ?? null;
+      const recordMatches =
+        app.present === true &&
+        app.pluginPresent === (expectedPath !== null) &&
+        (expectedPath === null ||
+          (typeof app.pluginPath === "string" &&
+            path.resolve(app.pluginPath).toLowerCase() ===
+              path.resolve(expectedPath).toLowerCase()));
+      if (!recordMatches) throw new Error("SMOKE_HELPER_UNEXPECTED_RECORD_TRANSITION");
+    }
+    phase = kind === "uninstall" ? "uninstalled" : "installed";
+    if (kind === "uninstall") {
+      activeInstall = activeInstallAfterUninstallCheck(
+        activeInstall,
+        result.status,
+        lstatPresence(install.dir),
+      );
+    }
+    return result;
+  } catch (error) {
+    phase = "failed";
+    throw error;
+  }
+}
+
 try {
+  mkdirSync(childTemp, { recursive: true });
+  realDataBefore = snapshotRealData(realDataDir);
+  realPluginBefore = snapshotPluginSiblings(realPluginDir);
+  tempProfileDirsBefore = tempProfileDirs();
   check("setup exe exists", existsSync(setupExe), `bytes=${fileSize(setupExe)}`);
+  if (!existsSync(setupExe)) throw new Error("setup executable is missing");
   const preProcs = procsUnderInstallDir();
   console.log(`pre-existing procs under future installDir: ${JSON.stringify(preProcs)}`);
 
@@ -327,7 +516,19 @@ try {
   // opted in with an explicit switch. /AWR_PLUGIN is deliberately absent: a
   // silent install must never write into an OpenCode profile without opt-in
   // (the helper test below covers opt-in with a throwaway USERPROFILE).
-  const inst = runWait(setupExe, ["/S", "/AWR_DESKTOP", "/AWR_STARTUP", `/D=${installDir}`]);
+  const inst = runInstallerMutation(
+    "install",
+    {
+      dir: installDir,
+      expectDesktop: true,
+      expectRun: true,
+      allowedPluginPaths: [
+        path.join(fakeProfile, ".config", "opencode", "plugins", "awr-bridge.js"),
+      ],
+    },
+    setupExe,
+    ["/S", "/AWR_DESKTOP", "/AWR_STARTUP", `/D=${installDir}`],
+  );
   console.log(`install exit=${inst.status} error=${inst.error}`);
   if (inst.stdout) console.log(`install stdout:\n${inst.stdout}`);
   if (inst.stderr) console.log(`install stderr:\n${inst.stderr}`);
@@ -386,11 +587,9 @@ try {
     `target=${shortcutTarget(uninstallLink)}`,
   );
 
-  check("HKCU uninstall key created", ps(`Test-Path '${hkcuKey}'`).trim() === "True");
-  check("HKCU app key created", ps(`Test-Path '${appKey}'`).trim() === "True");
-  const runValue = ps(
-    `(Get-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -Name 'AgentWorkReceipt' -ErrorAction SilentlyContinue).AgentWorkReceipt`,
-  ).trim();
+  check("HKCU uninstall key created", registryKeyExists(hkcuKey));
+  check("HKCU app key created", registryKeyExists(appKey));
+  const runValue = getRunValue();
   check(
     "Start with Windows Run value registered",
     runValue.toLowerCase().includes(shellExe.toLowerCase()),
@@ -399,7 +598,7 @@ try {
   const fakePlugin = path.join(fakeProfile, ".config", "opencode", "plugins", "awr-bridge.js");
   check("silent install did not write the plugin into a profile", !existsSync(fakePlugin));
   check("DisplayName registered", registryValue("DisplayName") === "Agent Work Receipt");
-  check("DisplayVersion registered", registryValue("DisplayVersion") === "0.1.0");
+  check("DisplayVersion registered", registryValue("DisplayVersion") === APP_VERSION);
   check("Publisher registered", registryValue("Publisher") === "Agent Work Receipt");
   check(
     "InstallLocation registered",
@@ -431,18 +630,27 @@ try {
   );
   check(
     "NoModify/NoRepair registered",
-    ps(
-      `$k = Get-ItemProperty 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\AgentWorkReceipt'; Write-Output ("$($k.NoModify),$($k.NoRepair)")`,
+    executePowerShell(
+      `$ErrorActionPreference = 'Stop'; $k = Get-ItemProperty -LiteralPath $env:AWR_SMOKE_REGISTRY_PATH -ErrorAction Stop; Write-Output ([string]$k.PSObject.Properties[$env:AWR_SMOKE_VALUE_NAME_A].Value + ',' + [string]$k.PSObject.Properties[$env:AWR_SMOKE_VALUE_NAME_B].Value)`,
+      {
+        AWR_SMOKE_REGISTRY_PATH: hkcuKey,
+        AWR_SMOKE_VALUE_NAME_A: "NoModify",
+        AWR_SMOKE_VALUE_NAME_B: "NoRepair",
+      },
     ).trim() === "1,1",
   );
 
   // The helper script is what users run to add, check, or remove the bridge
   // after installation. Point USERPROFILE at a throwaway directory so the real
   // user profile is never touched, and verify the registry record it writes.
-  const helper = runWait("cmd.exe", ["/d", "/c", helperExe, "install"], 30000, {
-    ...process.env,
-    USERPROFILE: fakeProfile,
-  });
+  const helper = runInstallerMutation(
+    "helper",
+    { dir: installDir },
+    "cmd.exe",
+    ["/d", "/c", helperExe, "install"],
+    childEnv({ USERPROFILE: fakeProfile }),
+    { path: fakePlugin },
+  );
   console.log(`helper install exit=${helper.status} error=${helper.error}`);
   if (helper.stdout) console.log(`helper stdout:\n${helper.stdout}`);
   if (helper.stderr) console.log(`helper stderr:\n${helper.stderr}`);
@@ -454,18 +662,13 @@ try {
   );
   check(
     "helper records plugin path for uninstall",
-    path
-      .resolve(
-        ps(
-          `$v = (Get-ItemProperty -Path '${appKey}' -Name InstalledOpenCodePlugin -ErrorAction SilentlyContinue).InstalledOpenCodePlugin; if ($v) { Write-Output $v }`,
-        ).trim(),
-      )
-      .toLowerCase() === fakePlugin.toLowerCase(),
-    `recorded=${ps(`(Get-ItemProperty -Path '${appKey}' -Name InstalledOpenCodePlugin).InstalledOpenCodePlugin`).trim()}`,
+    path.resolve(registryValue("InstalledOpenCodePlugin", appKey)).toLowerCase() ===
+      fakePlugin.toLowerCase(),
+    `recorded=${registryValue("InstalledOpenCodePlugin", appKey)}`,
   );
 
   const helperStatus = runWait("cmd.exe", ["/d", "/c", helperExe, "status"], 30000, {
-    ...process.env,
+    ...childEnv(),
     USERPROFILE: fakeProfile,
   });
   check("helper status exit 0", helperStatus.status === 0);
@@ -476,25 +679,31 @@ try {
     helperStatus.stdout.trim().split(/\r?\n/).slice(-3).join(" | "),
   );
 
-  const helperRemove = runWait("cmd.exe", ["/d", "/c", helperExe, "remove"], 30000, {
-    ...process.env,
-    USERPROFILE: fakeProfile,
-  });
+  const helperRemove = runInstallerMutation(
+    "helper",
+    { dir: installDir },
+    "cmd.exe",
+    ["/d", "/c", helperExe, "remove"],
+    childEnv({ USERPROFILE: fakeProfile }),
+    { path: null },
+  );
   console.log(`helper remove exit=${helperRemove.status}`);
   check("helper remove exit 0", helperRemove.status === 0);
   check("helper remove deletes installed plugin copy", !existsSync(fakePlugin));
   check(
     "helper remove clears recorded plugin path",
-    ps(
-      `$v = (Get-ItemProperty -Path '${appKey}' -Name InstalledOpenCodePlugin -ErrorAction SilentlyContinue).InstalledOpenCodePlugin; if ($v) { Write-Output $v }`,
-    ).trim() === "",
+    registryValue("InstalledOpenCodePlugin", appKey) === "",
   );
 
   // Re-install so the uninstaller has a recorded plugin path to leave alone.
-  const helperReinstall = runWait("cmd.exe", ["/d", "/c", helperExe, "install"], 30000, {
-    ...process.env,
-    USERPROFILE: fakeProfile,
-  });
+  const helperReinstall = runInstallerMutation(
+    "helper",
+    { dir: installDir },
+    "cmd.exe",
+    ["/d", "/c", helperExe, "install"],
+    childEnv({ USERPROFILE: fakeProfile }),
+    { path: fakePlugin },
+  );
   check("helper reinstall exit 0", helperReinstall.status === 0);
   check("helper reinstall restores plugin copy", existsSync(fakePlugin));
 
@@ -610,7 +819,7 @@ try {
       running.some((line) => line.includes("awr-daemon.exe")),
   );
 
-  const un = runWait(uninstallExe, ["/S"]);
+  const un = runInstallerMutation("uninstall", { dir: installDir }, uninstallExe, ["/S"]);
   console.log(`uninstall exit=${un.status} error=${un.error}`);
   if (un.stdout) console.log(`uninstall stdout:\n${un.stdout}`);
   if (un.stderr) console.log(`uninstall stderr:\n${un.stderr}`);
@@ -622,6 +831,13 @@ try {
     "uninstall cleanup",
   );
   check("uninstaller stopped installed processes and removed files", uninstalled);
+  // NSIS may return before its copied uninstaller finishes removing INSTDIR.
+  // Reconcile only after the post-uninstall wait has verified directory removal.
+  activeInstall = activeInstallAfterUninstallCheck(
+    activeInstall,
+    un.status,
+    lstatPresence(installDir),
+  );
   const shellExitAfter = await Promise.race([shellRun.exit, sleep(5000).then(() => null)]);
   const daemonExitAfter = await Promise.race([daemonRun.exit, sleep(5000).then(() => null)]);
   console.log(`shell exit after uninstall: ${JSON.stringify(shellExitAfter)}`);
@@ -633,15 +849,13 @@ try {
     console.log(`LEFTOVER_CONTENTS ${JSON.stringify(readdirSync(installDir))}`);
   check("start menu dir gone", !existsSync(startMenuDir));
   check("desktop shortcut gone", !existsSync(desktopLink));
-  check("HKCU uninstall key gone", ps(`Test-Path '${hkcuKey}'`).trim() === "False");
-  check("HKCU app key gone", ps(`Test-Path '${appKey}'`).trim() === "False");
-  const runValueAfter = ps(
-    `(Get-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -Name 'AgentWorkReceipt' -ErrorAction SilentlyContinue).AgentWorkReceipt`,
-  ).trim();
-  check("Start with Windows Run value removed", runValueAfter === "", `value=${runValueAfter}`);
+  check("HKCU uninstall key gone", !registryKeyExists(hkcuKey));
+  check("HKCU app key gone", !registryKeyExists(appKey));
+  check("Start with Windows Run value removed", !runPropertyExists());
   const afterProcs = procsUnderInstallDir();
   console.log(`procs under installDir after uninstall: ${JSON.stringify(afterProcs)}`);
   check("no processes remain after uninstall", afterProcs.length === 0);
+  checkFixedStateClear("direct uninstall leaves all seven fixed process/window surfaces clear");
 
   const tempProfileDirsAfter = tempProfileDirs();
   check(
@@ -650,20 +864,17 @@ try {
     `before=${JSON.stringify(tempProfileDirsBefore)} after=${JSON.stringify(tempProfileDirsAfter)}`,
   );
 
-  const realDataAfter = snapshotDir(realDataDir);
-  check(
-    "real LOCALAPPDATA data untouched by custom-dir uninstall",
-    JSON.stringify(realDataAfter) === JSON.stringify(realDataBefore),
-    `realDataDir=${realDataDir}`,
+  const realDataAfter = snapshotRealData(realDataDir);
+  checkSnapshot(
+    "real LOCALAPPDATA scoped snapshot unchanged after custom-dir uninstall (live logs and WebView2 contents excluded)",
+    realDataBefore,
+    realDataAfter,
   );
-  const realPluginAfter =
-    realPluginPath && existsSync(realPluginPath)
-      ? { exists: true, bytes: fileSize(realPluginPath), sha256: sha256File(realPluginPath) }
-      : { exists: false };
-  check(
-    "real OpenCode plugin untouched",
-    JSON.stringify(realPluginAfter) === JSON.stringify(realPluginBefore),
-    `path=${realPluginPath}`,
+  const realPluginAfter = snapshotPluginSiblings(realPluginDir);
+  checkSnapshot(
+    "real OpenCode awr-bridge.js sibling snapshot unchanged after custom-dir uninstall",
+    realPluginBefore,
+    realPluginAfter,
   );
 
   // --- setup.ps1 unattended cycle -------------------------------------------
@@ -675,24 +886,41 @@ try {
   // Fresh throwaway profile so the earlier helper test's plugin copy in
   // fakeProfile cannot mask an unexpected plugin write here.
   const setupProfile = path.join(tmpRoot, "setup-profile");
-  const runSetup = (args) =>
-    runWait(
-      "powershell.exe",
-      ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", setupScript, ...args],
-      180000,
-      { ...process.env, USERPROFILE: setupProfile },
-    );
-  const setupInstall = runSetup([
-    "-Silent",
-    "-SkipBuild",
-    "-Force",
-    "-NoPlugin",
-    "-NoShortcut",
-    "-NoStartup",
-    "-NoLaunch",
-    "-InstallDir",
-    setupDir,
-  ]);
+  const setupArgs = (args) => [
+    "-NoProfile",
+    "-NonInteractive",
+    "-ExecutionPolicy",
+    "Bypass",
+    "-File",
+    setupScript,
+    ...args,
+  ];
+  const runSetupCheck = (args) =>
+    runWait("powershell.exe", setupArgs(args), 180000, childEnv({ USERPROFILE: setupProfile }));
+  const setupInstall = runInstallerMutation(
+    "install",
+    {
+      dir: setupDir,
+      expectDesktop: false,
+      expectRun: false,
+      allowedPluginPaths: [
+        path.join(setupProfile, ".config", "opencode", "plugins", "awr-bridge.js"),
+      ],
+    },
+    "powershell.exe",
+    setupArgs([
+      "-Silent",
+      "-SkipBuild",
+      "-Force",
+      "-NoPlugin",
+      "-NoShortcut",
+      "-NoStartup",
+      "-NoLaunch",
+      "-InstallDir",
+      setupDir,
+    ]),
+    childEnv({ USERPROFILE: setupProfile }),
+  );
   console.log(`setup install exit=${setupInstall.status} error=${setupInstall.error}`);
   if (setupInstall.stdout) console.log(`setup install stdout:\n${setupInstall.stdout}`);
   if (setupInstall.stderr) console.log(`setup install stderr:\n${setupInstall.stderr}`);
@@ -709,46 +937,60 @@ try {
     ].every((rel) => existsSync(path.join(setupDir, rel))),
   );
   check("setup.ps1 skipped desktop shortcut", !existsSync(desktopLink));
-  check(
-    "setup.ps1 skipped startup registration",
-    ps(
-      `(Get-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -Name 'AgentWorkReceipt' -ErrorAction SilentlyContinue).AgentWorkReceipt`,
-    ).trim() === "",
-  );
+  check("setup.ps1 skipped startup registration", !runPropertyExists());
   check(
     "setup.ps1 skipped plugin with throwaway profile",
     !existsSync(path.join(setupProfile, ".config", "opencode", "plugins", "awr-bridge.js")),
   );
-  const setupCheck = runSetup(["-Check", "-Silent", "-InstallDir", setupDir]);
+  const setupCheck = runSetupCheck(["-Check", "-Silent", "-InstallDir", setupDir]);
   check("setup.ps1 -Check exit 0", setupCheck.status === 0, setupCheck.stdout.trim());
   check("setup.ps1 -Check reports SETUP_CHECK=ok", setupCheck.stdout.includes("SETUP_CHECK=ok"));
   check(
     "setup.ps1 -Check reports plugin status",
     setupCheck.stdout.includes("AWR_OPENCODE_PLUGIN="),
   );
-  const setupUninstall = runSetup(["-Uninstall", "-Silent", "-InstallDir", setupDir]);
+  const setupUninstall = runInstallerMutation(
+    "uninstall",
+    { dir: setupDir },
+    "powershell.exe",
+    setupArgs(["-Uninstall", "-Silent", "-InstallDir", setupDir]),
+    childEnv({ USERPROFILE: setupProfile }),
+  );
   console.log(`setup uninstall exit=${setupUninstall.status}`);
   check("setup.ps1 -Uninstall exit 0", setupUninstall.status === 0);
   check(
     "setup.ps1 -Uninstall reports uninstalled",
     setupUninstall.stdout.includes("SETUP_RESULT=uninstalled"),
   );
-  await waitFor(
+  const setupUninstalled = await waitFor(
     () => !existsSync(setupDir) && !existsSync(startMenuDir),
     15000,
     "setup uninstall cleanup",
   );
+  activeInstall = activeInstallAfterUninstallCheck(
+    activeInstall,
+    setupUninstall.status,
+    lstatPresence(setupDir),
+  );
+  check("setup.ps1 uninstall cleanup wait completed", setupUninstalled);
   check("setup.ps1 -Uninstall removed install dir", !existsSync(setupDir));
   check("setup.ps1 -Uninstall removed start menu dir", !existsSync(startMenuDir));
-  check(
-    "setup.ps1 -Uninstall removed uninstall registry key",
-    ps(`Test-Path '${hkcuKey}'`).trim() === "False",
+  check("setup.ps1 -Uninstall removed desktop shortcut", !lstatPresence(desktopLink));
+  check("setup.ps1 -Uninstall removed uninstall registry key", !registryKeyExists(hkcuKey));
+  check("setup.ps1 -Uninstall removed app registry key", !registryKeyExists(appKey));
+  check("setup.ps1 -Uninstall removed Run value", !runPropertyExists());
+  checkFixedStateClear("setup.ps1 uninstall leaves all seven fixed process/window surfaces clear");
+  const realDataFinal = snapshotRealData(realDataDir);
+  checkSnapshot(
+    "real LOCALAPPDATA scoped snapshot unchanged after setup.ps1 cycle (live logs and WebView2 contents excluded)",
+    realDataBefore,
+    realDataFinal,
   );
-  const realDataFinal = snapshotDir(realDataDir);
-  check(
-    "real LOCALAPPDATA data untouched by setup.ps1 cycle",
-    JSON.stringify(realDataFinal) === JSON.stringify(realDataBefore),
-    `realDataDir=${realDataDir}`,
+  const realPluginFinal = snapshotPluginSiblings(realPluginDir);
+  checkSnapshot(
+    "real OpenCode awr-bridge.js sibling snapshot unchanged after setup.ps1 cycle",
+    realPluginBefore,
+    realPluginFinal,
   );
 } catch (e) {
   exitCode = 1;
@@ -770,12 +1012,66 @@ try {
   console.log(
     `shellExited=${shellRun ? shellRun.shell.exitCode !== null : "n/a"} daemonExited=${daemonRun ? daemonRun.process.exitCode !== null : "n/a"}`,
   );
+
+  phase = "cleanup";
+  if (activeInstall) {
+    try {
+      const ownedUninstaller = path.join(activeInstall.dir, "uninstall.exe");
+      if (!lstatPresence(ownedUninstaller)) {
+        throw new Error("owned uninstall.exe is absent; fixed-state cleanup is unsafe");
+      }
+      const cleanup = runInstallerMutation("uninstall", activeInstall, ownedUninstaller, ["/S"]);
+      if (cleanup.status === 0) {
+        const trackedExits = [shellRun?.exit, daemonRun?.exit].filter(Boolean);
+        await Promise.race([Promise.all(trackedExits), sleep(15000)]);
+        await waitFor(
+          () => {
+            activeInstall = activeInstallAfterUninstallCheck(
+              activeInstall,
+              cleanup.status,
+              lstatPresence(path.dirname(ownedUninstaller)),
+            );
+            return activeInstall === null && fixedStateConflicts().length === 0;
+          },
+          15000,
+          "best-effort uninstall async surfaces",
+        );
+      }
+      console.log(`best-effort owned uninstall exit=${cleanup.status} error=${cleanup.error}`);
+      if (cleanup.status !== 0) exitCode = 1;
+    } catch (error) {
+      exitCode = 1;
+      console.error(
+        `SMOKE_CLEANUP_REFUSED ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
+  try {
+    const leftovers = fixedStateConflicts();
+    if (leftovers.length > 0) {
+      exitCode = 1;
+      console.error(`SMOKE_LEFTOVER_STATE ${JSON.stringify(leftovers)}`);
+    }
+  } catch (error) {
+    exitCode = 1;
+    console.error(
+      `SMOKE_LEFTOVER_STATE UNVERIFIABLE ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+
   try {
     rmSync(tmpRoot, { recursive: true, force: true });
     console.log(`TMP_CLEANED ${tmpRoot} exists=${existsSync(tmpRoot)}`);
   } catch (e) {
+    exitCode = 1;
     console.log(`TMP_CLEAN_FAILED ${e.message}`);
   }
-  console.log(`SMOKE_INSTALLER failures=${failures}`);
+  try {
+    preflight.lock.release();
+  } catch (error) {
+    exitCode = 1;
+    console.error(error instanceof Error ? error.message : String(error));
+  }
+  console.log(`SMOKE_INSTALLER failures=${failures} phase=${phase}`);
   process.exit(failures > 0 ? 1 : exitCode);
 }
