@@ -802,7 +802,6 @@ void test("awr-bridge deterministic fuzz: 250 secret-context combinations never 
     const afterHook = hooks["execute.after"];
     assert.ok(afterHook, "execute.after hook must register");
 
-    // Seeded xorshift32: identical generator and assertions on every run.
     let seed = 0x9e3779b9;
     const rand = (): number => {
       seed ^= seed << 13;
@@ -849,8 +848,6 @@ void test("awr-bridge deterministic fuzz: 250 secret-context combinations never 
       "passwordLoose ",
       "contextTokens: 123 ",
     ];
-    // Fillers are separated from secret contexts by a word boundary so every
-    // generated secret is genuinely covered by the redactor's key/prefix rules.
     const separators: readonly string[] = [" ", "\n", "; ", " | ", '{"note":"ok"} '];
 
     interface FuzzCase {

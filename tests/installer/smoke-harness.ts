@@ -696,7 +696,6 @@ export class VirtualWindows {
         this.deleteValue(s["appKey"]!, "InstalledOpenCodePlugin");
       } else if (args.includes("install")) {
         this.helperCalls.install++;
-        // Only a byte-identical copy is accepted as installed by the helper.
         this.vfs.addFile(fakePlugin, this.vfs.readFileSync(installedPlugin));
         this.setValue(s["appKey"]!, "InstalledOpenCodePlugin", "String", fakePlugin);
       }

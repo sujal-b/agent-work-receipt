@@ -2597,9 +2597,6 @@ fn drain_rotated_tail<R: Read + Seek>(
         stats,
         sids,
     );
-    // Keep the refreshed .1 stamp and the offset preserved by drain_spool_file
-    // so the next ingest retries the unread bytes. Advancing to the new base
-    // after a read error would permanently drop the unread rotated tail.
     reg.opencode_spool_stamp = Some(refreshed);
     !io_error
 }
@@ -4717,7 +4714,6 @@ mod tests {
         let mut stats = empty_spool_stats(now_iso());
         let mut sids = HashSet::new();
 
-        // More failures than the old 3-error cap must never skip the unread tail.
         for attempt in 1..=10 {
             let reader = FailingSpoolReader {
                 inner: File::open(&rotated_path).unwrap(),
@@ -4740,7 +4736,6 @@ mod tests {
             assert!(!spool_has_session(&journal, "ses_retry_b"));
         }
 
-        // Once the transient read error clears, the remaining tail is consumed.
         let proceed = drain_rotated_tail(
             File::open(&rotated_path).unwrap(),
             refreshed.clone(),
@@ -4778,7 +4773,6 @@ mod tests {
         let old_offset = reg.opencode_spool_offset;
         assert!(old_offset > 0);
 
-        // Writer finishes appending just before the rotation rename.
         append_spool_lines(
             &spool_path,
             &[spool_line(3, 1_002, "prompt", "ses_conc_tail")],

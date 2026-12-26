@@ -5,6 +5,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   symlinkSync,
@@ -1567,7 +1568,6 @@ void test("real Windows PowerShell executes production registry, process, window
     );
     assert.ok(uninstallSnapshot.subkeys.includes("SubProbe"));
 
-    // registryProperty distinguishes an existing empty property from a missing one.
     assert.equal(
       guardPowerShell(GUARD_CONSTANTS.POWER_SHELL_PROBES["registryProperty"]!, {
         AWR_SMOKE_REGISTRY_PATH: probeKey,
@@ -1630,9 +1630,7 @@ void test("real Windows PowerShell resolves a disposable .lnk shortcut with shor
       `$ErrorActionPreference = 'Stop'; $ws = New-Object -ComObject WScript.Shell; $s = $ws.CreateShortcut($env:AWR_SMOKE_LINK); $s.TargetPath = $env:AWR_SMOKE_TARGET; $s.Save()`,
       { AWR_SMOKE_LINK: link, AWR_SMOKE_TARGET: target },
     );
-    assert.equal(guardShortcutTarget(link), target);
-    // WScript.Shell.CreateShortcut resolves a real .lnk but yields no target for
-    // missing or malformed files; ownership checks must never treat those as ours.
+    assert.equal(realpathSync.native(guardShortcutTarget(link)), realpathSync.native(target));
     assert.equal(guardShortcutTarget(path.join(root, "missing.lnk")), "");
     const broken = path.join(root, "broken.lnk");
     writeFileSync(broken, "not-a-shortcut");
