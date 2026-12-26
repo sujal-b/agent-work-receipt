@@ -895,8 +895,7 @@ try {
     setupScript,
     ...args,
   ];
-  const runSetupCheck = (args) =>
-    runWait("powershell.exe", setupArgs(args), 180000, childEnv({ USERPROFILE: setupProfile }));
+  const runSetupCheck = (args) => runWait("powershell.exe", setupArgs(args), 180000, childEnv());
   const setupInstall = runInstallerMutation(
     "install",
     {
@@ -919,7 +918,7 @@ try {
       "-InstallDir",
       setupDir,
     ]),
-    childEnv({ USERPROFILE: setupProfile }),
+    childEnv(),
   );
   console.log(`setup install exit=${setupInstall.status} error=${setupInstall.error}`);
   if (setupInstall.stdout) console.log(`setup install stdout:\n${setupInstall.stdout}`);
@@ -949,12 +948,23 @@ try {
     "setup.ps1 -Check reports plugin status",
     setupCheck.stdout.includes("AWR_OPENCODE_PLUGIN="),
   );
+  console.log(
+    `setup ownership paths=${JSON.stringify({
+      startMenuDir,
+      entries: existsSync(startMenuDir) ? readdirSync(startMenuDir) : null,
+      targets: {
+        startMenu: shortcutTarget(startMenuLink),
+        helper: shortcutTarget(helperLink),
+        uninstall: shortcutTarget(uninstallLink),
+      },
+    })}`,
+  );
   const setupUninstall = runInstallerMutation(
     "uninstall",
     { dir: setupDir },
     "powershell.exe",
     setupArgs(["-Uninstall", "-Silent", "-InstallDir", setupDir]),
-    childEnv({ USERPROFILE: setupProfile }),
+    childEnv(),
   );
   console.log(`setup uninstall exit=${setupUninstall.status}`);
   check("setup.ps1 -Uninstall exit 0", setupUninstall.status === 0);
