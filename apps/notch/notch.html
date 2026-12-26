@@ -26,7 +26,7 @@
   --surface-2:rgba(255,255,255,.058);
   --chalk:#f4f4f5;
   --ash:#a1a1aa;
-  --dim:#71717a;
+  --dim:#8f8f98;
 
   --c-wait:#f59e0b;
   --c-wait-t:#fbbf24;
@@ -196,7 +196,7 @@ html.awr-solid #notch.open{border-radius:var(--r-card);}
   color:#d4d4d8;white-space:nowrap;
 }
 .peek-sess{
-  font-family:var(--mono);font-size:11px;color:var(--ash);
+  font-family:var(--font);font-size:11.5px;font-variant-numeric:tabular-nums;color:var(--ash);
   white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
 }
 .peek-dismiss{
@@ -418,6 +418,9 @@ html.awr-solid #notch.open{border-radius:var(--r-card);}
   position:absolute;
   left:0;top:0;
   width:540px;
+  max-width:100%;
+  min-width:0;
+  overflow:hidden;
   display:flex;
   flex-direction:column;
   visibility:hidden;
@@ -431,17 +434,23 @@ html.awr-solid #notch.open{border-radius:var(--r-card);}
 }
 html.awr-solid #detail{width:100%;}
 html.awr-lazy body{padding:0 !important;background:transparent !important;}
-html.awr-lazy #stage{padding-top:0 !important;}
+html.awr-lazy #stage{padding-top:0 !important;width:100%;height:100%;overflow:hidden;}
 html.awr-lazy #strip,html.awr-lazy #peek{display:none !important;}
-html.awr-lazy #notch{display:flex !important;flex-direction:column !important;width:540px !important;height:auto !important;max-height:var(--awr-exp-max-h,480px) !important;border-radius:24px !important;box-shadow:none !important;border:1px solid var(--hair-strong) !important;}
+html.awr-lazy #notch{display:flex !important;flex-direction:column !important;width:100% !important;min-width:0 !important;max-width:var(--awr-exp-max-w,540px) !important;height:auto !important;max-height:var(--awr-exp-max-h,480px) !important;border-radius:var(--r-card) !important;box-shadow:none !important;border:1px solid var(--hair-strong) !important;}
 html.awr-lazy #notch.open #detail{position:relative !important;visibility:visible !important;pointer-events:auto !important;width:100% !important;flex:1 1 auto !important;min-height:0 !important;}
 html.awr-lazy .exp-top,html.awr-lazy .sess-bar,html.awr-lazy .cf{flex:0 0 auto;}
 html.awr-lazy .exp-scroll{flex:1 1 auto;min-height:0;max-height:none;}
+html.awr-lazy .inner{width:100%;max-width:100%;min-width:0;}
 .diff-pill{
   display:inline-flex;align-items:center;gap:6px;height:24px;padding:0;
+  flex:0 1 auto;min-width:0;max-width:150px;overflow:hidden;
   font-family:var(--mono);font-size:11px;font-variant-numeric:tabular-nums;
   color:var(--ash);white-space:nowrap;line-height:1;
 }
+.diff-branch{
+  min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+}
+.diff-add,.diff-del{flex:0 0 auto;}
 .diff-add{color:#6ee7b7;}
 .diff-del{color:#fca5a5;}
 .pstat{
@@ -451,62 +460,89 @@ html.awr-lazy .exp-scroll{flex:1 1 auto;min-height:0;max-height:none;}
 .wait-card{
   padding:12px;border-radius:var(--r-well);
   background:rgba(245,158,11,.055);border:1px solid rgba(245,158,11,.28);
+  min-width:0;max-width:100%;overflow:hidden;
 }
 .wait-card-head{
-  display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;
+  display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;min-width:0;
 }
-.wait-card-title{font-size:12px;font-weight:600;color:var(--c-wait-t);}
-.wait-card-sub{font-size:11px;color:var(--ash);}
+.wait-card-title{font-size:12px;font-weight:600;color:var(--c-wait-t);min-width:0;overflow-wrap:anywhere;}
+.wait-card-sub{font-size:11px;color:var(--ash);flex:0 0 auto;white-space:nowrap;}
 .wait-card-detail{
   margin:0;padding:8px 10px;border-radius:var(--r-ctrl);
   background:rgba(0,0,0,.36);border:1px solid var(--hair-soft);
   font-family:var(--mono);font-size:11.5px;line-height:1.45;
   color:var(--chalk);white-space:pre-wrap;overflow-wrap:anywhere;
+  max-width:100%;max-height:112px;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;
 }
 .fail-card{
   padding:12px;border-radius:var(--r-well);
   background:rgba(242,155,118,.06);border:1px solid rgba(242,155,118,.28);
+  min-width:0;max-width:100%;overflow:hidden;
 }
-.fail-card-title{font-size:12px;font-weight:600;color:var(--c-fail);margin-bottom:6px;}
+.fail-card-title{font-size:12px;font-weight:600;color:var(--c-fail);margin-bottom:6px;min-width:0;overflow-wrap:anywhere;}
 .fail-card-detail{
   margin:0;padding:8px 10px;border-radius:var(--r-ctrl);
   background:rgba(0,0,0,.36);border:1px solid var(--hair-soft);
   font-family:var(--mono);font-size:11.5px;line-height:1.45;
   color:var(--chalk);white-space:pre-wrap;overflow-wrap:anywhere;
+  max-width:100%;max-height:112px;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;
 }
 .act-list li{
   display:flex;align-items:center;gap:8px;min-height:32px;padding:7px 12px;font-size:11.5px;line-height:1.35;
+  min-width:0;max-width:100%;overflow:hidden;
 }
 .act-list li + li{border-top:1px solid var(--hair-soft);}
 .act-dot{width:6px;height:6px;border-radius:999px;flex:0 0 auto;background:var(--dim);}
 .act-dot[data-st="ok"]{background:var(--c-done);}
 .act-dot[data-st="failed"]{background:var(--c-fail);}
 .act-dot[data-st="running"]{background:var(--c-wait);}
-.act-lbl{font-weight:520;color:var(--chalk);white-space:nowrap;flex:0 0 auto;}
+.act-lbl{font-weight:520;color:var(--chalk);white-space:nowrap;flex:0 0 auto;max-width:140px;overflow:hidden;text-overflow:ellipsis;}
 .act-det{
   font-family:var(--mono);font-size:11px;color:var(--ash);
-  min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+  flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
 }
+.act-list.expanded{
+  max-height:216px;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;
+}
+.act-more-row{
+  border-top:1px solid var(--hair-soft);
+  display:flex;
+}
+.act-more-btn{
+  width:100%;height:28px;padding:0 12px;
+  display:inline-flex;align-items:center;justify-content:center;
+  font-size:11px;font-weight:500;color:var(--dim);
+  cursor:pointer;
+  transition:background-color 120ms var(--ease-out),color 120ms var(--ease-out);
+}
+.act-more-btn:hover{background:rgba(255,255,255,.04);color:var(--chalk);}
+.act-more-btn:focus-visible{outline:2px solid var(--c-wait);outline-offset:-2px;}
 .exp-top{
   border-bottom:1px solid var(--hair);
+  min-width:0;max-width:100%;
 }
 .exp-head{
   display:flex;align-items:center;gap:8px;
   height:44px;padding:0 12px 0 16px;
+  min-width:0;overflow:hidden;
   cursor:pointer;user-select:none;
 }
 .exp-title{
   display:inline-flex;align-items:center;height:24px;
+  flex:0 1 auto;min-width:0;max-width:190px;
+  overflow:hidden;text-overflow:ellipsis;
   font-size:13.5px;font-weight:600;letter-spacing:-.012em;line-height:1;
   white-space:nowrap;
 }
 .exp-prompt{
   padding:0 16px 10px 42px;
   display:flex;align-items:baseline;justify-content:space-between;gap:12px;
+  min-width:0;max-width:100%;overflow:hidden;
 }
 .exp-prompt-txt{
   font-size:12px;line-height:1.42;color:var(--ash);font-weight:450;
   display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;
+  overflow-wrap:anywhere;word-break:break-word;
   min-width:0;flex:1 1 auto;
 }
 .exp-prompt-meta{
@@ -516,55 +552,76 @@ html.awr-lazy .exp-scroll{flex:1 1 auto;min-height:0;max-height:none;}
 .now-card{
   padding:12px;border-radius:var(--r-well);
   background:var(--surface-1);border:1px solid var(--hair);
+  min-width:0;max-width:100%;overflow:hidden;
 }
 .now-head{
-  display:flex;align-items:center;gap:8px;min-width:0;line-height:1.35;
+  display:flex;align-items:center;flex-wrap:wrap;gap:8px;row-gap:2px;
+  min-width:0;max-width:100%;line-height:1.35;
 }
 .now-verb{
   font-size:12px;font-weight:600;color:var(--c-done-t);white-space:nowrap;flex:0 0 auto;
+  max-width:100%;overflow:hidden;text-overflow:ellipsis;
 }
 .now-target{
   font-family:var(--mono);font-size:11.5px;color:var(--chalk);
-  overflow-wrap:anywhere;min-width:0;
+  flex:1 1 160px;min-width:0;max-width:100%;overflow-wrap:anywhere;word-break:break-word;
 }
 .now-tail{
   margin:8px 0 0;padding:8px 10px;border-radius:var(--r-ctrl);
   background:rgba(0,0,0,.38);border:1px solid var(--hair-soft);
   font-family:var(--mono);font-size:11px;line-height:1.42;color:var(--ash);
   white-space:pre-wrap;overflow-wrap:anywhere;
+  max-width:100%;max-height:92px;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;
 }
 .todo-list{list-style:none;margin:0;padding:0;}
 .todo-list li{
-  display:flex;align-items:center;gap:8px;min-height:32px;padding:7px 12px;font-size:12px;line-height:1.35;
+  display:flex;align-items:flex-start;gap:8px;min-height:32px;padding:7px 12px;font-size:12px;line-height:1.35;
+  min-width:0;max-width:100%;overflow:hidden;
 }
 .todo-list li + li{border-top:1px solid var(--hair-soft);}
-.todo-ic{font-family:var(--mono);font-size:11px;flex:0 0 auto;width:14px;text-align:center;}
+.todo-ic{font-family:var(--mono);font-size:11px;flex:0 0 auto;width:14px;text-align:center;margin-top:2px;}
 .todo-ic[data-st="completed"]{color:var(--c-done-t);}
 .todo-ic[data-st="in_progress"]{color:var(--c-wait-t);}
 .todo-ic[data-st="pending"]{color:var(--dim);}
+.todo-txt{flex:1 1 auto;min-width:0;overflow-wrap:anywhere;word-break:break-word;}
 .todo-txt[data-st="completed"]{color:var(--dim);text-decoration:line-through;text-decoration-color:rgba(161,161,170,.35);}
 .todo-txt[data-st="in_progress"]{color:var(--chalk);font-weight:500;}
 .todo-txt[data-st="pending"]{color:var(--ash);}
 .wait-risk{
   margin-top:8px;padding:4px 8px;border-radius:var(--r-ctrl);display:inline-flex;align-items:center;gap:6px;
+  max-width:100%;overflow-wrap:anywhere;
   background:rgba(242,155,118,.11);border:1px solid rgba(242,155,118,.3);
   font-size:11px;color:#fca5a5;font-weight:500;
 }
 .says-card{
-  padding:12px;border-radius:var(--r-well);
+  padding:0;border-radius:var(--r-well);
   background:var(--surface-1);border:1px solid var(--hair);
+  min-width:0;max-width:100%;overflow:hidden;
+}
+.says-inner{
+  padding:10px 12px;min-width:0;max-width:100%;
 }
 .says-head{
-  display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:5px;
+  display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:5px;min-width:0;
 }
-.says-title{font-size:11.5px;font-weight:550;color:var(--ash);}
+.says-title{font-size:11.5px;font-weight:550;color:var(--ash);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
 .says-badge{
   font-size:10.5px;padding:1px 7px;border-radius:var(--r-ctrl);
+  flex:0 0 auto;white-space:nowrap;
   background:rgba(255,255,255,.04);border:1px solid var(--hair);color:var(--dim);
 }
-.says-body{margin:0;font-size:12px;line-height:1.45;color:var(--chalk);}
+.says-body{
+  margin:0;font-size:12px;line-height:1.45;color:var(--chalk);
+  overflow-wrap:anywhere;word-break:break-word;min-width:0;max-width:100%;
+}
+.says-body.clamped{
+  display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden;
+}
+.says-body.expanded{
+  max-height:168px;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;
+}
 .diff-toggle{
-  height:20px;display:inline-flex;align-items:center;
+  height:20px;display:inline-flex;align-items:center;flex:0 0 auto;
   background:var(--surface-1);border:1px solid var(--hair);border-radius:var(--r-ctrl);
   font-family:var(--mono);font-size:10.5px;color:var(--ash);padding:0 7px;cursor:pointer;margin-right:4px;
 }
@@ -573,29 +630,42 @@ html.awr-lazy .exp-scroll{flex:1 1 auto;min-height:0;max-height:none;}
   margin:4px 12px 10px;padding:8px 10px;border-radius:var(--r-ctrl);
   background:rgba(0,0,0,.45);border:1px solid var(--hair-soft);
   font-family:var(--mono);font-size:11px;line-height:1.4;
-  max-height:180px;overflow:auto;white-space:pre;
+  max-width:100%;max-height:180px;overflow:auto;white-space:pre;
 }
 .patch-box .pl-add{color:#6ee7b7;display:block;}
 .patch-box .pl-del{color:#fca5a5;display:block;}
 .patch-box .pl-hunk{color:#93c5fd;display:block;}
 .patch-box .pl-ctx{color:#a1a1aa;display:block;}
+.act-right{
+  margin-left:auto;display:inline-flex;align-items:center;gap:8px;flex:0 0 auto;
+}
+.act-stat{
+  font-family:var(--mono);font-size:10.5px;font-variant-numeric:tabular-nums;
+  color:var(--dim);white-space:nowrap;flex:0 0 auto;
+}
 .act-tm{
-  margin-left:auto;font-family:var(--mono);font-size:11px;
+  font-family:var(--mono);font-size:11px;
   font-variant-numeric:tabular-nums;color:var(--dim);flex:0 0 auto;
 }
 .sid-btn{
   display:inline-flex;align-items:center;gap:5px;
+  flex:0 1 auto;min-width:0;max-width:210px;overflow:hidden;
   height:24px;padding:0 6px;border-radius:var(--r-ctrl);
   border:1px solid transparent;
-  font-family:var(--mono);font-size:11.5px;font-weight:450;line-height:1;
+  font-family:var(--font);font-size:12px;font-weight:500;line-height:1;
+  font-variant-numeric:tabular-nums;
   color:var(--ash);cursor:pointer;
   transition:background-color 120ms var(--ease-out),border-color 120ms var(--ease-out),color 120ms var(--ease-out);
+}
+.sid-txt{
+  display:block;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
 }
 .sid-btn:hover{background:var(--surface-1);border-color:var(--hair);color:var(--chalk);}
 .sid-btn:focus-visible{outline:2px solid var(--c-wait);outline-offset:1px;}
 
 .head-right{
   margin-left:auto;
+  flex:0 0 auto;white-space:nowrap;
   display:flex;align-items:center;gap:10px;
 }
 .head-stamp{
@@ -621,15 +691,17 @@ html.awr-lazy .exp-scroll{flex:1 1 auto;min-height:0;max-height:none;}
   border-top:1px solid var(--hair-soft);
   background:rgba(255,255,255,.018);
   display:flex;flex-direction:column;gap:6px;
+  min-width:0;max-width:100%;overflow:hidden;
 }
 .prefs-row{
   display:flex;align-items:center;justify-content:space-between;gap:12px;
   min-height:26px;font-size:11.5px;color:var(--ash);
+  min-width:0;max-width:100%;
 }
-.prefs-lbl{display:flex;align-items:center;gap:8px;min-width:0;}
-.prefs-sub{font-size:10.5px;color:var(--dim);}
+.prefs-lbl{display:flex;align-items:center;gap:8px;min-width:0;flex:1 1 auto;overflow-wrap:anywhere;}
+.prefs-sub{font-size:10.5px;color:var(--dim);min-width:0;overflow-wrap:anywhere;}
 .prefs-pill{
-  height:22px;padding:0 9px;border-radius:999px;
+  height:22px;padding:0 9px;border-radius:999px;flex:0 0 auto;
   border:1px solid var(--hair);background:var(--surface-1);
   font-size:11px;font-weight:520;color:var(--ash);cursor:pointer;
   transition:background-color 120ms var(--ease-out),border-color 120ms var(--ease-out),color 120ms var(--ease-out);
@@ -642,13 +714,22 @@ html.awr-lazy .exp-scroll{flex:1 1 auto;min-height:0;max-height:none;}
 .diag-list{
   margin-top:10px;border:1px solid var(--hair);border-radius:var(--r-well);
   background:var(--surface-1);overflow:hidden;
+  min-width:0;max-width:100%;
 }
+.diag-list:first-child{margin-top:0;}
 .diag-row{
   display:flex;align-items:center;justify-content:space-between;gap:10px;
-  min-height:34px;padding:6px 12px;font-size:11.5px;color:var(--ash);
+  min-height:32px;padding:7px 12px;font-size:11.5px;color:var(--ash);
+  min-width:0;max-width:100%;overflow:hidden;
 }
 .diag-row + .diag-row{border-top:1px solid var(--hair-soft);}
-.diag-left{display:flex;align-items:center;gap:8px;min-width:0;}
+.diag-left{display:flex;align-items:center;gap:8px;min-width:0;flex:1 1 auto;}
+.diag-left > span:last-child{min-width:0;overflow-wrap:anywhere;}
+.diag-status{
+  font-family:var(--mono);font-size:10.5px;color:var(--dim);white-space:nowrap;flex:0 0 auto;
+}
+.diag-status[data-s="ok"]{color:var(--c-done-t);}
+.diag-status[data-s="warn"]{color:var(--c-wait-t);}
 .diag-dot{width:6px;height:6px;border-radius:999px;background:var(--dim);flex:0 0 auto;}
 .diag-dot[data-s="ok"]{background:var(--c-done);}
 .diag-dot[data-s="warn"]{background:var(--c-wait);}
@@ -656,6 +737,7 @@ html.awr-lazy .exp-scroll{flex:1 1 auto;min-height:0;max-height:none;}
 .sess-bar{
   display:flex;align-items:center;gap:6px;
   padding:8px 16px;
+  min-width:0;max-width:100%;
   border-bottom:1px solid var(--hair-soft);
   background:rgba(255,255,255,.012);
   overflow-x:auto;scrollbar-width:none;
@@ -665,21 +747,23 @@ html.awr-lazy .exp-scroll{flex:1 1 auto;min-height:0;max-height:none;}
   flex:0 0 auto;
   display:inline-flex;align-items:center;gap:2px;
   height:26px;padding:0 4px 0 9px;
+  max-width:200px;min-width:0;overflow:hidden;
   border-radius:var(--r-ctrl);
   border:1px solid transparent;
   background:rgba(255,255,255,.025);
   transition:background-color 120ms var(--ease-out),border-color 120ms var(--ease-out);
 }
 .sess-tab:hover{background:var(--surface-1);border-color:var(--hair);}
-.sess-tab[aria-selected="true"]{
+.sess-tab[data-selected="true"]{
   background:var(--surface-2);border-color:var(--hair-strong);
 }
 .sess-pick{
   display:inline-flex;align-items:center;gap:6px;height:24px;
+  flex:1 1 auto;min-width:0;overflow:hidden;
   padding:0 4px 0 0;font-size:11.5px;font-weight:500;line-height:1;
   color:var(--ash);cursor:pointer;
 }
-.sess-tab[aria-selected="true"] .sess-pick{color:var(--chalk);}
+.sess-tab[data-selected="true"] .sess-pick{color:var(--chalk);}
 .sess-pick:focus-visible{outline:2px solid var(--c-wait);outline-offset:1px;border-radius:4px;}
 .sess-tab .sdot{width:6px;height:6px;border-radius:999px;background:var(--dim);flex:0 0 auto;}
 .sess-tab .sdot[data-l="waiting"]{background:var(--c-wait);}
@@ -687,15 +771,15 @@ html.awr-lazy .exp-scroll{flex:1 1 auto;min-height:0;max-height:none;}
 .sess-tab .sdot[data-l="done"]{background:var(--c-done);}
 .sess-tab .sdot[data-l="fail"]{background:var(--c-fail);}
 .sess-tab .sdot[data-l="unknown"]{background:var(--c-clay);}
-.sess-tab .sm{font-family:var(--mono);font-size:11px;line-height:1;white-space:nowrap;}
+.sess-tab .sm{font-family:var(--font);font-size:11.5px;font-variant-numeric:tabular-nums;line-height:1;white-space:nowrap;min-width:0;overflow:hidden;text-overflow:ellipsis;}
 .sess-x{
-  width:18px;height:18px;border-radius:4px;
+  width:18px;height:18px;border-radius:4px;flex:0 0 auto;
   display:inline-grid;place-items:center;
   font-size:13px;line-height:1;color:var(--dim);
-  opacity:.55;cursor:pointer;
+  opacity:.78;cursor:pointer;
   transition:opacity 120ms var(--ease-out),background-color 120ms var(--ease-out),color 120ms var(--ease-out);
 }
-.sess-tab:hover .sess-x,.sess-tab[aria-selected="true"] .sess-x{opacity:.9;}
+.sess-tab:hover .sess-x,.sess-tab[data-selected="true"] .sess-x{opacity:1;}
 .sess-x:hover{background:rgba(255,255,255,.10);color:var(--chalk);}
 .sess-x:focus-visible{outline:2px solid var(--c-wait);opacity:1;}
 .sess-util{
@@ -708,29 +792,55 @@ html.awr-lazy .exp-scroll{flex:1 1 auto;min-height:0;max-height:none;}
 .exp-scroll{
   overflow-y:auto;overflow-x:hidden;
   max-height:420px;
+  min-width:0;max-width:100%;
   overscroll-behavior:contain;
-  scrollbar-width:thin;
-  scrollbar-color:rgba(255,255,255,.14) transparent;
 }
-.exp-scroll::-webkit-scrollbar{width:4px;}
-.exp-scroll::-webkit-scrollbar-button{display:none;height:0;width:0;}
-.exp-scroll::-webkit-scrollbar-track{background:transparent;}
-.exp-scroll::-webkit-scrollbar-thumb{
+.exp-scroll::-webkit-scrollbar,
+.act-list.expanded::-webkit-scrollbar,
+.says-body.expanded::-webkit-scrollbar,
+.wait-card-detail::-webkit-scrollbar,
+.fail-card-detail::-webkit-scrollbar,
+.now-tail::-webkit-scrollbar,
+.patch-box::-webkit-scrollbar{width:4px;height:4px;}
+.exp-scroll::-webkit-scrollbar-button,
+.act-list.expanded::-webkit-scrollbar-button,
+.says-body.expanded::-webkit-scrollbar-button,
+.wait-card-detail::-webkit-scrollbar-button,
+.fail-card-detail::-webkit-scrollbar-button,
+.now-tail::-webkit-scrollbar-button,
+.patch-box::-webkit-scrollbar-button{display:none;height:0;width:0;}
+.exp-scroll::-webkit-scrollbar-track,
+.act-list.expanded::-webkit-scrollbar-track,
+.says-body.expanded::-webkit-scrollbar-track,
+.wait-card-detail::-webkit-scrollbar-track,
+.fail-card-detail::-webkit-scrollbar-track,
+.now-tail::-webkit-scrollbar-track,
+.patch-box::-webkit-scrollbar-track{background:transparent;}
+.exp-scroll::-webkit-scrollbar-thumb,
+.act-list.expanded::-webkit-scrollbar-thumb,
+.says-body.expanded::-webkit-scrollbar-thumb,
+.wait-card-detail::-webkit-scrollbar-thumb,
+.fail-card-detail::-webkit-scrollbar-thumb,
+.now-tail::-webkit-scrollbar-thumb,
+.patch-box::-webkit-scrollbar-thumb{
   background:rgba(255,255,255,.16);border-radius:999px;
 }
-.inner{padding:12px 16px;}
+.inner{padding:12px 16px;min-width:0;max-width:100%;}
 
+.block{min-width:0;max-width:100%;}
 .block + .block{margin-top:12px;}
 .bh{
   display:flex;align-items:center;justify-content:space-between;
-  gap:8px;margin-bottom:6px;
+  gap:8px;margin-bottom:6px;min-width:0;
 }
 .bh h2{
   margin:0;
+  min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
   font-size:11.5px;font-weight:550;letter-spacing:0;line-height:1.2;
   color:var(--ash);
 }
 .bn{
+  flex:0 0 auto;white-space:nowrap;
   font-family:var(--mono);font-size:11px;font-weight:450;
   color:var(--dim);font-variant-numeric:tabular-nums;
 }
@@ -740,24 +850,28 @@ html.awr-lazy .exp-scroll{flex:1 1 auto;min-height:0;max-height:none;}
   border:1px solid var(--hair);
   border-radius:var(--r-well);
   overflow:hidden;
+  min-width:0;max-width:100%;
 }
 ul{list-style:none;margin:0;padding:0;}
 
 .checks li{
-  display:grid;
-  grid-template-columns:minmax(108px,auto) minmax(128px,1fr) auto;
-  column-gap:10px;row-gap:3px;align-items:center;
-  padding:8px 12px;
+  display:flex;align-items:center;justify-content:space-between;gap:10px;
+  min-height:32px;padding:7px 12px;
+  min-width:0;max-width:100%;overflow:hidden;
+}
+.check-right{
+  display:inline-flex;align-items:center;gap:6px;flex:0 0 auto;
 }
 .ev-wrap{
-  display:inline-flex;align-items:center;gap:7px;flex-wrap:wrap;min-width:0;
+  display:inline-flex;align-items:center;gap:7px;flex-wrap:wrap;
+  flex:1 1 auto;min-width:0;overflow:hidden;
 }
 .cmeta{
   font-family:var(--mono);font-size:10.5px;color:var(--ash);
   padding:1px 5px;border-radius:4px;
   background:rgba(255,255,255,.045);
   border:1px solid var(--hair-soft);
-  white-space:nowrap;
+  white-space:nowrap;max-width:160px;overflow:hidden;text-overflow:ellipsis;
 }
 .ccounts{
   font-family:var(--mono);font-size:10.5px;color:var(--dim);
@@ -766,6 +880,7 @@ ul{list-style:none;margin:0;padding:0;}
 .checks li + li{border-top:1px solid var(--hair-soft);}
 .ev{
   display:inline-flex;align-items:center;gap:7px;
+  min-width:0;overflow-wrap:anywhere;
   font-size:12.5px;font-weight:530;line-height:1.3;
   color:var(--chalk);
 }
@@ -777,7 +892,7 @@ ul{list-style:none;margin:0;padding:0;}
 
 .freshcell{
   font-size:11.5px;line-height:1.35;color:var(--ash);
-  overflow-wrap:break-word;
+  white-space:nowrap;flex:0 0 auto;
 }
 .freshcell[data-f="stale"],.freshcell[data-f="unknown"]{color:var(--c-clay);}
 .prov{
@@ -795,17 +910,22 @@ ul{list-style:none;margin:0;padding:0;}
   border:1px solid var(--hair);
   border-radius:var(--r-well);
   padding:0;
+  overflow:hidden;
+  min-width:0;max-width:100%;
 }
 .unknowns li{
   display:flex;align-items:flex-start;gap:8px;min-height:32px;padding:7px 12px;
+  min-width:0;max-width:100%;overflow:hidden;
   font-size:12px;line-height:1.4;color:var(--ash);overflow-wrap:break-word;
 }
 .unknowns li + li{border-top:1px solid var(--hair-soft);}
 .unk-dot{width:6px;height:6px;border-radius:999px;background:var(--c-clay);flex:0 0 auto;margin-top:5px;}
+.unk-txt{flex:1 1 auto;min-width:0;overflow-wrap:anywhere;word-break:break-word;}
 
 .paths li{
   display:flex;align-items:center;justify-content:space-between;gap:8px;
   min-height:32px;padding:7px 12px;
+  min-width:0;max-width:100%;overflow:hidden;
   cursor:pointer;
   transition:background-color 110ms var(--ease-out);
 }
@@ -813,8 +933,8 @@ ul{list-style:none;margin:0;padding:0;}
 .paths li:hover{background:rgba(255,255,255,.045);}
 .path{
   font-family:var(--mono);font-size:11.5px;line-height:1.4;
+  flex:1 1 auto;min-width:0;
   overflow-wrap:anywhere;word-break:break-word;
-  min-width:0;
 }
 .pdir{color:var(--dim);}
 .pfile{color:rgba(244,244,245,.92);font-weight:500;}
@@ -834,22 +954,24 @@ ul{list-style:none;margin:0;padding:0;}
   margin:0;font-size:12px;line-height:1.5;color:var(--dim);
   padding:2px 0;
 }
-.notice{padding:4px 0 2px;}
+.notice{padding:4px 0 2px;min-width:0;max-width:100%;}
 .notice h2{
   margin:0 0 5px;font-size:13.5px;font-weight:560;letter-spacing:-.01em;
   color:var(--chalk);
 }
-.notice p{margin:0;font-size:12px;line-height:1.55;color:var(--ash);max-width:48ch;}
+.notice p{margin:0;font-size:12px;line-height:1.55;color:var(--ash);max-width:100%;overflow-wrap:anywhere;}
+.notice code{white-space:nowrap;font-family:var(--mono);font-size:11px;}
 
 .cf{
-  display:flex;align-items:center;justify-content:space-between;gap:12px;
+  display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;row-gap:8px;
+  min-width:0;max-width:100%;
   padding:10px 16px 12px;
   border-top:1px solid var(--hair-soft);
   font-size:11px;color:var(--dim);
   background:rgba(255,255,255,.012);
 }
 .cf-meta{
-  display:inline-flex;align-items:center;gap:6px;min-width:0;flex:1 1 auto;
+  display:inline-flex;align-items:center;gap:6px;min-width:0;flex:1 1 120px;
   white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
 }
 .cf-hdot{width:6px;height:6px;border-radius:999px;background:var(--dim);flex:0 0 auto;}
@@ -858,7 +980,7 @@ ul{list-style:none;margin:0;padding:0;}
 .cf-hdot[data-h="unavailable"],.cf-hdot[data-h="unsupported"]{background:var(--c-fail);}
 .cf b{font-family:var(--mono);font-weight:450;color:var(--ash);}
 .act-bar{
-  display:flex;align-items:center;gap:6px;margin-left:auto;flex-shrink:0;
+  display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:6px;margin-left:auto;flex:0 1 auto;max-width:100%;
 }
 .act-btn{
   display:inline-flex;align-items:center;justify-content:center;gap:4px;
@@ -898,6 +1020,50 @@ ul{list-style:none;margin:0;padding:0;}
     transition-duration:.01ms !important;
   }
   .skel{animation:none !important;opacity:.55;}
+}
+@media (forced-colors: active){
+  #notch,#peek .peek-bar,.group,.unknowns,.wait-card,.fail-card,.now-card,.says-card,.diag-list,.patch-box,.prefs-drawer,.sess-tab,.act-btn,.prefs-pill,.diff-toggle,.close-btn,.prov,.cmeta,.says-badge{
+    forced-color-adjust:none;
+    border-color:ButtonBorder !important;
+  }
+  #notch,.group,.unknowns,.wait-card,.fail-card,.now-card,.says-card,.diag-list,.patch-box,.prefs-drawer{
+    background:Canvas !important;
+    color:CanvasText !important;
+  }
+  .status,.exp-title,.pfile,.ev,.now-target,.says-body,.notice h2,.diag-row,.diag-status,.prefs-lbl,.prefs-row,.act-btn,.act-more-btn,.prefs-pill,.sess-pick,.sess-x,.sess-util,.close-btn,.sid-btn,.diff-toggle,.bh h2,.bn,.pdir,.pcopy,.ccounts,.cmeta,.freshcell,.prov,.head-stamp,.act-stat,.act-tm,.exp-prompt-txt,.exp-prompt-meta,.prefs-sub,.cf,.empty,.empty-row,.notice p,.unknowns li,.says-title,.says-badge{
+    color:CanvasText !important;
+  }
+  .lamp .dot,.sdot,.ev i,.unk-dot,.diag-dot,.cf-hdot,.act-dot{
+    forced-color-adjust:none;
+    background:CanvasText !important;
+    border:1px solid CanvasText !important;
+  }
+  .sess-tab[data-selected="true"]{
+    background:Highlight !important;
+    border-color:Highlight !important;
+  }
+  .sess-tab[data-selected="true"] .sess-pick,
+  .sess-tab[data-selected="true"] .sess-x{
+    color:HighlightText !important;
+  }
+  .sess-tab[data-selected="true"] .sdot{
+    background:HighlightText !important;
+    border-color:HighlightText !important;
+  }
+  .act-btn,.prefs-pill,.diff-toggle,.close-btn{
+    background:ButtonFace !important;
+    color:ButtonText !important;
+    border-color:ButtonBorder !important;
+  }
+  .act-btn.primary{
+    background:Highlight !important;
+    color:HighlightText !important;
+    border-color:Highlight !important;
+  }
+  .act-btn:focus-visible,.act-more-btn:focus-visible,.prefs-pill:focus-visible,.sess-pick:focus-visible,.sess-x:focus-visible,.close-btn:focus-visible,.sid-btn:focus-visible,.diff-toggle:focus-visible{
+    outline:2px solid Highlight !important;
+    outline-offset:1px;
+  }
 }
 </style>
 </head>
@@ -958,15 +1124,74 @@ ul{list-style:none;margin:0;padding:0;}
   var EXPANDED_R = 20;
   var EXPANDED_MIN_H = 140;
   var DEFAULT_EXPANDED_MAX_H = 480;
+  var DEFAULT_EXPANDED_MAX_W = 540;
+  function clampExpandedMaxH(n) {
+    if (!isFinite(n) || n <= 0) return DEFAULT_EXPANDED_MAX_H;
+    return Math.min(1200, Math.max(EXPANDED_MIN_H, Math.round(n)));
+  }
   function parseExpandedMaxH() {
     var raw = _qs.get("maxh");
     if (!raw) return DEFAULT_EXPANDED_MAX_H;
-    var n = Number(raw);
-    if (!isFinite(n) || n <= 0) return DEFAULT_EXPANDED_MAX_H;
-    return Math.min(1200, Math.max(EXPANDED_MIN_H, n));
+    return clampExpandedMaxH(Number(raw));
   }
-  var EXPANDED_MAX_H = parseExpandedMaxH();
+  function parseExpandedMaxW() {
+    var raw = _qs.get("maxw");
+    if (!raw) return DEFAULT_EXPANDED_MAX_W;
+    var n = Number(raw);
+    if (!isFinite(n) || n <= 0) return DEFAULT_EXPANDED_MAX_W;
+    return Math.min(DEFAULT_EXPANDED_MAX_W, Math.max(240, Math.round(n)));
+  }
+  var BASE_EXPANDED_MAX_H = parseExpandedMaxH();
+  var EXPANDED_MAX_H = BASE_EXPANDED_MAX_H;
+  var EXPANDED_MAX_W = parseExpandedMaxW();
+  var IS_NATIVE_HOST = !!(window.chrome && window.chrome.webview);
   rootEl.style.setProperty("--awr-exp-max-h", EXPANDED_MAX_H + "px");
+  rootEl.style.setProperty("--awr-exp-max-w", EXPANDED_MAX_W + "px");
+  function currentExpandedW() { return Math.min(EXPANDED_W, EXPANDED_MAX_W); }
+  function applyViewportBounds(maxH, maxW) {
+    var changed = false;
+    if (typeof maxH === "number" && isFinite(maxH) && maxH > 0) {
+      var nextBaseH = clampExpandedMaxH(maxH);
+      if (nextBaseH !== BASE_EXPANDED_MAX_H) {
+        BASE_EXPANDED_MAX_H = nextBaseH;
+        changed = true;
+      }
+    }
+    var nextMaxH = BASE_EXPANDED_MAX_H;
+    if (!LAZY_HOST && !IS_NATIVE_HOST && typeof window.innerHeight === "number" && isFinite(window.innerHeight) && window.innerHeight >= EXPANDED_MIN_H) {
+      nextMaxH = Math.min(nextMaxH, Math.max(EXPANDED_MIN_H, window.innerHeight));
+    }
+    if (nextMaxH !== EXPANDED_MAX_H) {
+      EXPANDED_MAX_H = nextMaxH;
+      rootEl.style.setProperty("--awr-exp-max-h", EXPANDED_MAX_H + "px");
+      changed = true;
+    }
+    if (typeof maxW === "number" && isFinite(maxW) && maxW > 0) {
+      var nextMaxW = Math.min(DEFAULT_EXPANDED_MAX_W, Math.max(240, Math.round(maxW)));
+      if (nextMaxW !== EXPANDED_MAX_W) {
+        EXPANDED_MAX_W = nextMaxW;
+        rootEl.style.setProperty("--awr-exp-max-w", EXPANDED_MAX_W + "px");
+        changed = true;
+      }
+    }
+    if (changed) {
+      var scrollEl = detail.querySelector(".exp-scroll");
+      if (scrollEl && !LAZY_HOST) {
+        var headH = (detail.querySelector(".exp-top") || detail.querySelector(".exp-head") || {}).offsetHeight || 48;
+        var barH = (detail.querySelector(".sess-bar") || {}).offsetHeight || 0;
+        var cfH = (detail.querySelector(".cf") || {}).offsetHeight || 0;
+        scrollEl.style.maxHeight = Math.max(80, EXPANDED_MAX_H - headH - barH - cfH - expandedBorderY()) + "px";
+      }
+      if (expanded) {
+        var nextH = measureExpandedHeight();
+        if (Math.abs(nextH - expandedH) > 0.5) {
+          expandedH = nextH;
+          if (!LAZY_HOST) springTo({ w: currentExpandedW(), h: expandedH, r: EXPANDED_R, s: 1, kw: 340, dw: 29, kh: 360, dh: 29 });
+        }
+        scheduleMetrics(false);
+      }
+    }
+  }
   var POLL_ACTIVE_MS = 1500;
   var POLL_IDLE_MS = 12000;
   var POLL_OFFLINE_MAX_MS = 6500;
@@ -1010,6 +1235,9 @@ ul{list-style:none;margin:0;padding:0;}
     unknown: { word: "Unknown", shortWord: "Unknown", lamp: "unknown", pulse: false }
   };
   var openPatches = {};
+  var showAllActivities = Object.create(null);
+  var showFullSays = Object.create(null);
+  var ACTIVITY_PREVIEW_LIMIT = 4;
   function classifyWaitRisk(text) {
     if (!text) return "";
     var s = String(text);
@@ -1053,6 +1281,41 @@ ul{list-style:none;margin:0;padding:0;}
   var showArchived = false;
   var confirmClearArmed = false;
   var confirmDismissSid = "";
+  var confirmClearTimer = 0;
+  var confirmDismissTimer = 0;
+  var selectionGen = 0;
+  var lastRenderedDetailSid = "";
+  var deferredDetailRender = false;
+  function clearConfirmTimers() {
+    clearTimeout(confirmClearTimer);
+    confirmClearTimer = 0;
+    clearTimeout(confirmDismissTimer);
+    confirmDismissTimer = 0;
+  }
+  function resetConfirmState() {
+    clearConfirmTimers();
+    confirmClearArmed = false;
+    confirmDismissSid = "";
+  }
+  function reconcileConfirmState(v) {
+    if (confirmClearArmed && (!v || !v.sessions || v.sessions.length <= 1)) {
+      confirmClearArmed = false;
+      clearTimeout(confirmClearTimer);
+      confirmClearTimer = 0;
+    }
+    if (confirmDismissSid) {
+      var list = (v && v.sessions) || [];
+      var found = false;
+      for (var i = 0; i < list.length; i++) {
+        if (list[i].session_id === confirmDismissSid) { found = true; break; }
+      }
+      if (!found) {
+        confirmDismissSid = "";
+        clearTimeout(confirmDismissTimer);
+        confirmDismissTimer = 0;
+      }
+    }
+  }
   var expanded = false;
   var prefsOpen = false;
   var shellState = null;
@@ -1143,7 +1406,7 @@ ul{list-style:none;margin:0;padding:0;}
       if (reason === "collapse") {
         postType("awr-notch-collapse-settled", { collapsedWidth: collapsedW, collapsedHeight: COLLAPSED_H });
       } else if (reason === "resize") {
-        postType("awr-notch-settled", { collapsedWidth: collapsedW, collapsedHeight: COLLAPSED_H, width: EXPANDED_W, height: expandedH });
+        postType("awr-notch-settled", { collapsedWidth: collapsedW, collapsedHeight: COLLAPSED_H, width: currentExpandedW(), height: expandedH });
       }
       return;
     }
@@ -1198,10 +1461,116 @@ ul{list-style:none;margin:0;padding:0;}
     }
     return out.join(" ");
   }
+  function formatModelLabel(raw) {
+    var s = String(raw == null ? "" : raw).trim();
+    if (!s) return { short: "", full: "" };
+    if (s.charAt(0) === "{") {
+      var id = "";
+      var prov = "";
+      try {
+        var obj = JSON.parse(s);
+        if (obj && typeof obj === "object") {
+          id = String(obj.id || obj.modelID || obj.model || obj.name || "").trim();
+          prov = String(obj.providerID || obj.provider || "").trim();
+        }
+      } catch (e) {
+        var idMatch = s.match(/"(?:id|modelID|model|name)"\s*:\s*"([^"]+)"/);
+        var provMatch = s.match(/"(?:providerID|provider)"\s*:\s*"([^"]+)"/);
+        if (idMatch) id = idMatch[1].trim();
+        if (provMatch) prov = provMatch[1].trim();
+      }
+      if (!id) return { short: "", full: "" };
+      var shortPart = id.split("/").pop() || id;
+      var fullStr = prov && id.indexOf("/") < 0 ? (prov + "/" + id) : id;
+      return { short: shortPart, full: fullStr };
+    }
+    var shortPlain = s.split("/").pop() || s;
+    return { short: shortPlain, full: s };
+  }
+  function formatActivityLabel(raw) {
+    var s = String(raw == null ? "" : raw).trim();
+    if (!s) return "Tool";
+    var k = s.toLowerCase();
+    if (k === "websearch") return "Web search";
+    if (k === "webfetch") return "Web fetch";
+    if (k === "todowrite" || k === "todo_write") return "Plan update";
+    if (k === "task") return "Subtask";
+    if (k === "multiedit") return "Multi-edit";
+    if (k === "str_replace") return "Edit";
+    if (k === "apply_patch") return "Patch";
+    if (s === s.toLowerCase()) return s.charAt(0).toUpperCase() + s.slice(1);
+    return s;
+  }
+  function formatUntitledSessionLabel(sessionId, tailLen) {
+    var raw = String(sessionId || "").trim();
+    if (!raw) return "Session";
+    var cleaned = raw.replace(/^ses(?:s|sion)?[_-]+/i, "").replace(/^[_-]+|[_-]+$/g, "");
+    if (!cleaned) return "Session";
+    var len = typeof tailLen === "number" && tailLen > 0 ? tailLen : 4;
+    if (len === 4) {
+      if (cleaned.length <= 6 && /^[A-Za-z0-9]+$/.test(cleaned)) {
+        return "Session · " + cleaned;
+      }
+      var parts = cleaned.split(/[_-]+/).filter(Boolean);
+      if (parts.length > 1) {
+        var lastPart = parts[parts.length - 1];
+        if (lastPart.length >= 2 && lastPart.length <= 6) {
+          return "Session · " + lastPart;
+        }
+      }
+    }
+    var tail = cleaned.length > len ? cleaned.slice(-len) : cleaned;
+    return "Session · " + tail;
+  }
+  function clipPromptSnippet(prompt, maxLen) {
+    var s = String(prompt || "").replace(/\s+/g, " ").trim();
+    if (!s) return "";
+    var limit = maxLen || 28;
+    if (s.length <= limit) return s;
+    var cut = s.slice(0, limit - 1).replace(/\s+\S*$/, "");
+    if (!cut || cut.length < Math.floor(limit * 0.5)) cut = s.slice(0, limit - 1);
+    return cut.replace(/[.,;:\s-]+$/, "") + "…";
+  }
   function sessionDisplayName(s) {
     if (!s) return "";
     if (s.title && String(s.title).trim()) return String(s.title).trim();
-    return shortId(s.session_id);
+    if (s.latest_prompt && String(s.latest_prompt).trim()) return clipPromptSnippet(s.latest_prompt, 28);
+    return formatUntitledSessionLabel(s.session_id, 4);
+  }
+  function buildTabLabelMap(tabs) {
+    var map = Object.create(null);
+    var counts = Object.create(null);
+    var used = Object.create(null);
+    for (var i = 0; i < tabs.length; i++) {
+      var base = sessionDisplayName(tabs[i]);
+      counts[base] = (counts[base] || 0) + 1;
+    }
+    for (var j = 0; j < tabs.length; j++) {
+      var s = tabs[j];
+      var sid = String(s.session_id || "");
+      var baseName = sessionDisplayName(s);
+      var lbl = baseName;
+      var hasTitle = !!(s.title && String(s.title).trim());
+      var hasPrompt = !!(s.latest_prompt && String(s.latest_prompt).trim());
+      if (counts[baseName] > 1) {
+        if (!hasTitle && !hasPrompt) {
+          var lens = [4, 6, 8, 999];
+          for (var li = 0; li < lens.length; li++) {
+            var cand = formatUntitledSessionLabel(sid, lens[li]);
+            if (!used[cand] || li === lens.length - 1) { lbl = cand; break; }
+          }
+        } else if (sid.length > 0) {
+          var cleaned = sid.replace(/^ses(?:s|sion)?[_-]+/i, "").replace(/^[_-]+|[_-]+$/g, "");
+          var suffix4 = cleaned.length > 4 ? cleaned.slice(-4) : cleaned;
+          var suffix8 = cleaned.length > 8 ? cleaned.slice(-8) : cleaned;
+          lbl = baseName + " · " + suffix4;
+          if (used[lbl]) lbl = baseName + " · " + suffix8;
+        }
+      }
+      used[lbl] = true;
+      map[sid] = lbl;
+    }
+    return map;
   }
   function formatCheckCounts(c) {
     if (!c) return "";
@@ -1512,6 +1881,16 @@ ul{list-style:none;margin:0;padding:0;}
     list.length = 0;
   }
 
+  var pendingLineCleanup = null;
+  function flushLineTransition() {
+    killAnims(lineAnims);
+    if (pendingLineCleanup) {
+      var fn = pendingLineCleanup;
+      pendingLineCleanup = null;
+      fn();
+    }
+  }
+
   function renderLine(v, animate) {
     var built = buildRow(v);
     var html = built.html;
@@ -1525,11 +1904,11 @@ ul{list-style:none;margin:0;padding:0;}
     var prevCollapsedW = collapsedW;
     collapsedW = measureCollapsedWidth(html);
 
+    flushLineTransition();
+
     var next = activeLayer === rowA ? rowB : rowA;
     next.innerHTML = html;
     fitLine(next, collapsedW);
-
-    killAnims(lineAnims);
 
     if (!animate || reduced() || !next.animate || expanded) {
       activeLayer.style.opacity = "0";
@@ -1542,22 +1921,26 @@ ul{list-style:none;margin:0;padding:0;}
       var prev = activeLayer;
       next.removeAttribute("aria-hidden");
       next.style.opacity = "0";
-      var aOut = prev.animate([
-        { opacity: 1, transform: "translateY(0px)", filter: "blur(0px)" },
-        { opacity: 0, transform: "translateY(-4px)", filter: "blur(2.5px)" }
-      ], { duration: 130, easing: EASE_CSS, fill: "forwards" });
-      var aIn = next.animate([
-        { opacity: 0, transform: "translateY(5px)", filter: "blur(3px)" },
-        { opacity: 1, transform: "translateY(0px)", filter: "blur(0px)" }
-      ], { duration: 220, delay: 35, easing: EASE_CSS, fill: "forwards" });
-      lineAnims.push(aOut, aIn);
-      aIn.onfinish = function () {
+      var cleanup = function () {
         prev.innerHTML = "";
         prev.style.opacity = "0";
         prev.setAttribute("aria-hidden", "true");
         next.style.opacity = "1";
-        try { aOut.cancel(); aIn.cancel(); } catch (e) {}
+        next.removeAttribute("aria-hidden");
         activeLayer = next;
+      };
+      pendingLineCleanup = cleanup;
+      var aOut = prev.animate([
+        { opacity: 1, transform: "translateY(0px)" },
+        { opacity: 0, transform: "translateY(-3px)" }
+      ], { duration: 150, easing: EASE_CSS, fill: "forwards" });
+      var aIn = next.animate([
+        { opacity: 0, transform: "translateY(3px)" },
+        { opacity: 1, transform: "translateY(0px)" }
+      ], { duration: 180, delay: 0, easing: EASE_CSS, fill: "forwards" });
+      lineAnims.push(aOut, aIn);
+      aIn.onfinish = function () {
+        if (pendingLineCleanup === cleanup) flushLineTransition();
       };
     }
 
@@ -1632,7 +2015,7 @@ ul{list-style:none;margin:0;padding:0;}
       var ds = (r && r.diff_stat) || null;
       if (branchName || (ds && (ds.added > 0 || ds.deleted > 0))) {
         out.push('<span class="diff-pill" title="Workspace git branch & delta">' +
-          (branchName ? '<span>' + esc(branchName) + '</span>' : '') +
+          (branchName ? '<span class="diff-branch">' + esc(branchName) + '</span>' : '') +
           (ds && (ds.added > 0 || ds.deleted > 0) ? '<span class="diff-add">+' + esc(ds.added) + '</span><span class="diff-del">-' + esc(ds.deleted) + '</span>' : '') +
           '</span>');
       }
@@ -1640,7 +2023,7 @@ ul{list-style:none;margin:0;padding:0;}
     out.push('<div class="head-right">');
     var stamp = active ? dateParts(active.last_observed_at) : null;
     if (stamp) {
-      out.push('<span class="head-stamp" title="' + esc(stamp.title) + '">' + esc(stamp.text) + '</span>');
+      out.push('<span class="head-stamp" title="' + esc(stamp.title) + '">Last ' + esc(stamp.text) + '</span>');
     }
     out.push('<button type="button" class="close-btn" data-action="toggle-prefs" aria-expanded="' + (prefsOpen ? "true" : "false") + '" aria-label="Notch controls" title="Notch controls">' +
       '<svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><circle cx="2.2" cy="6" r="1.1" fill="currentColor"/><circle cx="6" cy="6" r="1.1" fill="currentColor"/><circle cx="9.8" cy="6" r="1.1" fill="currentColor"/></svg></button>');
@@ -1649,11 +2032,15 @@ ul{list-style:none;margin:0;padding:0;}
     out.push('</div></div>');
 
     if (active && (latestPrompt || ctxTok > 0)) {
-      var promptLine = latestPrompt || sessionDisplayName(active);
+      var hasExplicitTitle = !!(active.title && String(active.title).trim());
+      var promptText = latestPrompt || "";
+      var showPromptText = !!promptText && (hasExplicitTitle || promptText !== dispLabel);
       var tokTxt = formatTokensK(ctxTok);
-      out.push('<div class="exp-prompt"><span class="exp-prompt-txt" title="' + esc(promptLine) + '">' + esc(promptLine) + '</span>' +
-        (tokTxt ? '<span class="exp-prompt-meta">' + esc(tokTxt) + '</span>' : '') +
-        '</div>');
+      if (showPromptText || tokTxt) {
+        out.push('<div class="exp-prompt"><span class="exp-prompt-txt"' + (showPromptText ? ' title="' + esc(promptText) + '"' : '') + '>' + (showPromptText ? esc(promptText) : '') + '</span>' +
+          (tokTxt ? '<span class="exp-prompt-meta">' + esc(tokTxt) + '</span>' : '') +
+          '</div>');
+      }
     }
     if (prefsOpen) {
       var ss = shellState || {};
@@ -1661,11 +2048,11 @@ ul{list-style:none;margin:0;padding:0;}
       var pState = ss.plugin_state || "unknown";
       var pLabel = pState === "connected" ? "Connected" : (pState === "outdated" ? "Update available" : "Not installed");
       out.push('<div class="prefs-drawer" role="region" aria-label="Notch controls">' +
-        '<div class="prefs-row"><span class="prefs-lbl">Mute pop-up alerts <span class="prefs-sub">(strip only)</span></span>' +
+        '<div class="prefs-row"><span class="prefs-lbl">Mute peeks</span>' +
         '<button type="button" class="prefs-pill" data-shell-cmd="toggle_mute" data-on="' + (ss.mute_peeks ? "true" : "false") + '">' + (ss.mute_peeks ? "Muted" : "Off") + '</button></div>' +
-        '<div class="prefs-row"><span class="prefs-lbl">Tuck when idle <span class="prefs-sub">(auto-shrink)</span></span>' +
+        '<div class="prefs-row"><span class="prefs-lbl">Auto-tuck when idle</span>' +
         '<button type="button" class="prefs-pill" data-shell-cmd="toggle_tuck_idle" data-on="' + (ss.tuck_when_idle ? "true" : "false") + '">' + (ss.tuck_when_idle ? "On" : "Off") + '</button></div>' +
-        '<div class="prefs-row"><span class="prefs-lbl">Tuck to top edge <span class="prefs-sub">(hide strip)</span></span>' +
+        '<div class="prefs-row"><span class="prefs-lbl">Tuck to edge</span>' +
         '<button type="button" class="prefs-pill" data-shell-cmd="toggle_tuck_manual" data-on="' + (ss.tucked_manual ? "true" : "false") + '">' + (ss.tucked_manual ? "Tucked" : "Off") + '</button></div>' +
         '<div class="prefs-row"><span class="prefs-lbl">Start with Windows</span>' +
         '<button type="button" class="prefs-pill" data-shell-cmd="toggle_startup" data-on="' + (ss.startup_enabled ? "true" : "false") + '"' + (canMgr ? '' : ' disabled') + '>' + (ss.startup_enabled ? "On" : "Off") + '</button></div>' +
@@ -1677,7 +2064,7 @@ ul{list-style:none;margin:0;padding:0;}
           : '<span class="prefs-sub">' + esc(pLabel) + '</span>') +
         '</div>' +
         (ss.last_error ? '<div class="prefs-row"><span class="prefs-sub" style="color:var(--c-fail)">' + esc(ss.last_error) + '</span></div>' : '') +
-        '<div class="prefs-row"><span class="prefs-lbl">Exit notch cleanly</span>' +
+        '<div class="prefs-row"><span class="prefs-lbl">Quit notch</span>' +
         '<button type="button" class="prefs-pill warn" data-shell-cmd="quit">Quit</button></div>' +
         '</div>');
     }
@@ -1688,20 +2075,22 @@ ul{list-style:none;margin:0;padding:0;}
     if (v.kind === "live" && (liveTabs.length + archTabs.length > 1 || archTabs.length > 0)) {
       var tabList = liveTabs.length ? liveTabs.slice() : [];
       if (showArchived || !liveTabs.length) tabList = tabList.concat(archTabs);
+      var tabLabels = buildTabLabelMap(tabList);
       out.push('<div class="sess-bar" role="tablist" aria-label="Observed sessions">');
       for (var si = 0; si < tabList.length; si++) {
         var s = tabList[si];
         var sst = STATUS[s.lifecycle] || STATUS.unknown;
         var isSel = active && s.session_id === active.session_id;
-        var tabName = sessionDisplayName(s);
+        var tabName = tabLabels[String(s.session_id || "")] || sessionDisplayName(s);
         var tabDot = sst.lamp;
         if (s.sub_state === "failed") tabDot = "fail";
-        out.push('<div class="sess-tab" role="tab" aria-selected="' + (isSel ? "true" : "false") + '" title="' + esc(sst.word + " · " + s.session_id) + '">' +
-          '<button type="button" class="sess-pick" data-session-id="' + esc(s.session_id) + '">' +
+        var isTabDismissArmed = confirmDismissSid === s.session_id;
+        out.push('<div class="sess-tab" role="presentation"' + (isSel ? ' data-selected="true"' : '') + ' title="' + esc(sst.word + " · " + s.session_id) + '">' +
+          '<button type="button" class="sess-pick" role="tab" aria-selected="' + (isSel ? "true" : "false") + '" data-session-id="' + esc(s.session_id) + '">' +
           '<span class="sdot" data-l="' + esc(tabDot) + '"></span>' +
           '<span class="sm">' + esc(tabName) + '</span>' +
           '</button>' +
-          '<button type="button" class="sess-x" data-dismiss-sid="' + esc(s.session_id) + '" aria-label="Remove ' + esc(tabName) + ' from history" title="Remove session from local history">×</button>' +
+          '<button type="button" class="sess-x' + (isTabDismissArmed ? ' warn' : '') + '" data-dismiss-sid="' + esc(s.session_id) + '" aria-label="' + esc(isTabDismissArmed ? "Confirm remove " + tabName + " from history" : "Remove " + tabName + " from history") + '" title="' + esc(isTabDismissArmed ? "Click again to confirm removal" : "Remove session from local history") + '">' + (isTabDismissArmed ? "?" : "×") + '</button>' +
           '</div>');
       }
       if (liveTabs.length > 0 && archTabs.length > 0) {
@@ -1714,63 +2103,56 @@ ul{list-style:none;margin:0;padding:0;}
     out.push('<div class="exp-scroll"><div class="inner">');
 
     if (v.kind === "loading") {
-      out.push('<section class="block"><div class="bh"><h2>Checks</h2></div><p class="empty"><span class="skel" style="width:180px;height:8px"></span></p></section>' +
-        '<section class="block"><div class="bh"><h2>Changed paths</h2></div><p class="empty"><span class="skel" style="width:220px;height:8px"></span></p></section>');
+      out.push('<section class="block" data-block-key="loading"><span class="skel" style="display:block;width:180px;height:9px"></span><span class="skel" style="display:block;width:240px;height:9px;margin-top:10px"></span></section>');
     } else if (v.kind === "unreachable") {
-      out.push('<div class="notice"><h2>Daemon unreachable</h2>' +
-        '<p>Waiting for pipe · auto-retry</p></div>');
+      out.push('<div class="notice"><p>Waiting for pipe · auto-retry</p></div>');
     } else if (v.kind === "empty") {
       var ssEmpty = shellState;
-      out.push('<div class="notice"><h2>No sessions yet</h2>' +
-        '<p>Start an OpenCode session and the notch will pick it up automatically.</p>');
+      out.push('<div class="notice">');
       if (ssEmpty) {
         var ps = ssEmpty.plugin_state || "unknown";
         var pOk = ps === "connected";
-        var pTxt = pOk ? "OpenCode bridge plugin connected" : (ps === "outdated" ? "OpenCode bridge plugin update available" : "OpenCode bridge plugin not installed");
         var sOk = !!ssEmpty.spool_found;
-        var sTxt = sOk ? "Local spool ready" : (pOk ? "Bridge connected. Start a new OpenCode session (or restart OpenCode if already running) to stream live checks." : "Local spool created on first OpenCode session");
-        var ocMissing = ssEmpty.opencode_found === false;
         var canInstallHere = !pOk && ssEmpty.can_manage && ssEmpty.has_plugin_helper;
-        var diagHint = "";
-        if (ocMissing && !pOk) {
-          diagHint = canInstallHere
-            ? '<p style="margin-top:8px">OpenCode config not found yet. Open or install OpenCode once, or install the bridge now and start OpenCode when ready.</p>'
-            : '<p style="margin-top:8px">OpenCode config not found yet. Open or install OpenCode once, then install the bridge via <b>Start Menu → Install OpenCode Plugin</b> (or <code>install-opencode-plugin.cmd</code>).</p>';
-        } else if (!pOk && (!ssEmpty.can_manage || !ssEmpty.has_plugin_helper)) {
-          diagHint = '<p style="margin-top:8px">Install via <b>Start Menu → Install OpenCode Plugin</b> (or <code>install-opencode-plugin.cmd</code>), then restart OpenCode.</p>';
-        }
+        var pRight = pOk
+          ? '<span class="diag-status" data-s="ok">Connected</span>'
+          : (canInstallHere
+              ? '<button type="button" class="prefs-pill" data-shell-cmd="install_plugin">' + (ps === "outdated" ? "Update" : "Install") + '</button>'
+              : '<span class="diag-status" data-s="warn">' + (ps === "outdated" ? "Update ready" : "Not installed") + '</span>');
         out.push('<div class="diag-list">' +
-          '<div class="diag-row"><span class="diag-left"><span class="diag-dot" data-s="' + (pOk ? "ok" : "warn") + '"></span><span>' + esc(pTxt) + '</span></span>' +
-          (canInstallHere
-            ? '<button type="button" class="prefs-pill" data-shell-cmd="install_plugin">' + (ps === "outdated" ? "Update" : "Install") + '</button>'
+          '<div class="diag-row"><span class="diag-left"><span class="diag-dot" data-s="' + (pOk ? "ok" : "warn") + '"></span><span>OpenCode bridge</span></span>' + pRight + '</div>' +
+          ((!pOk || !sOk)
+            ? '<div class="diag-row"><span class="diag-left"><span class="diag-dot" data-s="' + (sOk ? "ok" : "warn") + '"></span><span>Session spool</span></span>' +
+              '<span class="diag-status" data-s="' + (sOk ? "ok" : "warn") + '">' + (sOk ? "Ready" : "Waiting for session") + '</span></div>'
             : '') +
           '</div>' +
-          '<div class="diag-row"><span class="diag-left"><span class="diag-dot" data-s="' + (sOk ? "ok" : "warn") + '"></span><span>' + esc(sTxt) + '</span></span></div>' +
-          '</div>' +
           (ssEmpty.last_error ? '<p style="margin-top:8px;color:var(--c-fail)">' + esc(ssEmpty.last_error) + '</p>' : '') +
-          diagHint);
+          (!pOk && !canInstallHere ? '<p style="margin-top:8px">Run <b>Start Menu → Install OpenCode Plugin</b></p>' : ''));
       } else {
-        out.push('<p>First time here? Open Agent Work Receipt in the Start Menu and run Install OpenCode Plugin, then restart OpenCode.</p>');
+        out.push('<div class="diag-list">' +
+          '<div class="diag-row"><span class="diag-left"><span class="diag-dot" data-s="warn"></span><span>OpenCode bridge</span></span><span class="diag-status" data-s="warn">Not installed</span></div>' +
+          '<div class="diag-row"><span class="diag-left"><span class="diag-dot" data-s="warn"></span><span>Session spool</span></span><span class="diag-status" data-s="warn">Waiting for session</span></div>' +
+          '</div><p style="margin-top:8px">Run <b>Start Menu → Install OpenCode Plugin</b></p>');
       }
       out.push('</div>');
     } else if (!r) {
       out.push('<div class="notice"><h2>Receipt pending</h2>' +
-        '<p>Observed · awaiting projection</p></div>');
+        '<p>Loading details…</p></div>');
     } else {
       if (lampState === "waiting") {
         var wTitle = (waitKind === "form" || waitKind === "question") ? "Input required" : "Permission required";
-        var wText = waitDetail || "Open OpenCode to review and answer this request.";
+        var wText = waitDetail || "Review in OpenCode";
         var wRisk = classifyWaitRisk(wText);
         out.push('<section class="block"><div class="wait-card"><div class="wait-card-head">' +
           '<span class="wait-card-title">' + esc(wTitle) + '</span>' +
-          '<span class="wait-card-sub">Read-only · answer in OpenCode</span></div>' +
+          '<span class="wait-card-sub">Read-only</span></div>' +
           '<p class="wait-card-detail">' + esc(wText) + '</p>' +
           (wRisk ? '<span class="wait-risk">Heuristic risk · ' + esc(wRisk) + '</span>' : '') +
           '</div></section>');
       }
       if (failSummary || subState === "failed" || subState === "interrupted") {
         var fTitle = subState === "interrupted" ? "Execution stopped" : "Execution failed";
-        var fText = failSummary || (subState === "interrupted" ? "Stopped before completion." : "Agent execution reported an error.");
+        var fText = failSummary || (subState === "interrupted" ? "Stopped" : "Error reported");
         out.push('<section class="block"><div class="fail-card">' +
           '<div class="fail-card-title">' + esc(fTitle) + '</div>' +
           '<p class="fail-card-detail">' + esc(fText) + '</p></div></section>');
@@ -1778,11 +2160,51 @@ ul{list-style:none;margin:0;padding:0;}
 
       if ((lampState === "live" || lampState === "loading") && (liveVerb || liveTarget || (r.live_output_tail && r.live_output_tail.length))) {
         var tailLines = r.live_output_tail || [];
-        out.push('<section class="block"><div class="bh"><h2>Now</h2></div><div class="now-card">' +
-          '<div class="now-head"><span class="now-verb">' + esc(liveVerb || "Working") + '</span>' +
-          (liveTarget ? '<span class="now-target">' + esc(liveTarget) + '</span>' : '') + '</div>' +
-          (tailLines.length ? '<pre class="now-tail">' + esc(tailLines.join("\n")) + '</pre>' : '') +
-          '</div></section>');
+        var nowActs = r.recent_activities || [];
+        var latestAct = nowActs.length ? nowActs[nowActs.length - 1] : null;
+        var nowVerb = liveVerb;
+        var nowTarget = liveTarget;
+        if (!nowVerb || nowVerb === word) {
+          if (latestAct && (latestAct.label || latestAct.detail)) {
+            if (!nowTarget && latestAct.detail) {
+              nowVerb = formatActivityLabel(latestAct.label) || "Running";
+              nowTarget = latestAct.detail;
+            } else if (latestAct.label && latestAct.detail && nowTarget !== latestAct.detail) {
+              var detLow = String(latestAct.detail).toLowerCase();
+              var tgtLow = String(nowTarget).toLowerCase();
+              var detTrim = detLow.replace(/(?:\.\.\.|…)+$/, "").trim();
+              var tgtTrim = tgtLow.replace(/(?:\.\.\.|…)+$/, "").trim();
+              var isSameTruncated = (tgtTrim.length >= 8 && detLow.indexOf(tgtTrim) === 0) ||
+                (detTrim.length >= 8 && tgtLow.indexOf(detTrim) === 0);
+              if (detLow.endsWith("/" + tgtLow) || detLow.endsWith("\\" + tgtLow) || isSameTruncated) {
+                nowVerb = formatActivityLabel(latestAct.label);
+                nowTarget = String(latestAct.detail).length >= String(nowTarget).length ? latestAct.detail : nowTarget;
+              } else {
+                nowVerb = formatActivityLabel(latestAct.label) + " · " + latestAct.detail;
+              }
+            } else {
+              nowVerb = formatActivityLabel(latestAct.label) || latestAct.detail;
+            }
+          } else {
+            nowVerb = word === "Working" ? "Current step" : "Running";
+          }
+        }
+        var rawLatestLow = latestAct && latestAct.label ? String(latestAct.label).toLowerCase() : "";
+        var verbMatchesHeader = !nowVerb || nowVerb === word ||
+          nowVerb.toLowerCase() === word.toLowerCase() ||
+          (word === "Searching web" && (rawLatestLow === "websearch" || nowVerb === "Web search")) ||
+          (word === "Fetching page" && (rawLatestLow === "webfetch" || nowVerb === "Web fetch")) ||
+          (word === "Updating plan" && (rawLatestLow === "todowrite" || rawLatestLow === "todo_write" || nowVerb === "Plan update")) ||
+          (word === "Delegating" && (rawLatestLow === "task" || nowVerb === "Subtask")) ||
+          (word === "Working" && (nowVerb === "Current step" || nowVerb === "Running"));
+        var hideRedundantNow = !nowTarget && tailLines.length === 0 && verbMatchesHeader;
+        if (!hideRedundantNow) {
+          out.push('<section class="block"><div class="bh"><h2>Now</h2></div><div class="now-card">' +
+            '<div class="now-head"><span class="now-verb">' + esc(nowVerb) + '</span>' +
+            (nowTarget ? '<span class="now-target">' + esc(nowTarget) + '</span>' : '') + '</div>' +
+            (tailLines.length ? '<pre class="now-tail">' + esc(tailLines.join("\n")) + '</pre>' : '') +
+            '</div></section>');
+        }
       }
 
       var todos = r.todos || [];
@@ -1802,94 +2224,162 @@ ul{list-style:none;margin:0;padding:0;}
       }
 
       if (r.agent_says && lampState !== "live") {
-        out.push('<section class="block"><div class="says-card">' +
+        var saysText = String(r.agent_says || "");
+        var saysLong = saysText.length > 220 || saysText.split("\n").length > 4;
+        var saysExpanded = saysLong && !!showFullSays[r.session_id];
+        var saysBodyCls = saysLong ? (saysExpanded ? "says-body expanded" : "says-body clamped") : "says-body";
+        out.push('<section class="block"><div class="says-card"><div class="says-inner">' +
           '<div class="says-head"><span class="says-title">Agent says</span><span class="says-badge">Reported</span></div>' +
-          '<p class="says-body">' + esc(r.agent_says) + '</p></div></section>');
+          '<p class="' + saysBodyCls + '">' + esc(saysText) + '</p></div>' +
+          (saysLong
+            ? '<div class="act-more-row"><button type="button" class="act-more-btn" data-toggle-says="' + esc(r.session_id) + '" aria-expanded="' + (saysExpanded ? "true" : "false") + '">' +
+              (saysExpanded ? 'Show less' : 'Read more') + '</button></div>'
+            : '') +
+          '</div></section>');
+      }
+
+      var paths = r.changed_paths || [];
+      var diffByPath = Object.create(null);
+      var diffNormEntries = [];
+      function normPath(p) {
+        return String(p || "").replace(/\\/g, "/").replace(/^\.\//, "").toLowerCase();
+      }
+      if (r.diff_stat && Array.isArray(r.diff_stat.files)) {
+        for (var di = 0; di < r.diff_stat.files.length; di++) {
+          var df = r.diff_stat.files[di];
+          if (df && df.path) {
+            diffByPath[df.path] = df;
+            diffNormEntries.push({ key: normPath(df.path), stat: df });
+          }
+        }
+      }
+      function lookupDiffStatForActivity(detailPath) {
+        var dn = normPath(detailPath);
+        if (!dn) return null;
+        for (var idx = 0; idx < diffNormEntries.length; idx++) {
+          if (diffNormEntries[idx].key === dn) return diffNormEntries[idx].stat;
+        }
+        for (var idx2 = 0; idx2 < diffNormEntries.length; idx2++) {
+          var ek2 = diffNormEntries[idx2].key;
+          if (dn.endsWith("/" + ek2) || ek2.endsWith("/" + dn)) return diffNormEntries[idx2].stat;
+        }
+        return null;
+      }
+      function isEditActivity(label) {
+        var l = String(label || "").toLowerCase();
+        return l === "edit" || l === "write" || l === "patch" || l === "multiedit" || l === "str_replace" || l === "apply_patch";
+      }
+      function formatDeltaHtml(fstat, cls) {
+        if (!fstat) return "";
+        if (fstat.binary) return '<span class="' + cls + '">bin</span>';
+        if (fstat.added > 0 || fstat.deleted > 0) {
+          return '<span class="' + cls + '"><span class="diff-add">+' + esc(fstat.added) + '</span> <span class="diff-del">-' + esc(fstat.deleted) + '</span></span>';
+        }
+        return "";
       }
 
       var acts = (r.recent_activities || []).slice().reverse();
       if (acts.length) {
-        out.push('<section class="block"><div class="bh"><h2>Activity</h2><span class="bn">' + acts.length + '</span></div><div class="group"><ul class="act-list">');
-        for (var ai = 0; ai < acts.length; ai++) {
-          var ac = acts[ai];
+        var canToggleActs = acts.length > ACTIVITY_PREVIEW_LIMIT + 1;
+        var actsExpanded = canToggleActs && !!showAllActivities[r.session_id];
+        var visibleActs = (canToggleActs && !actsExpanded) ? acts.slice(0, ACTIVITY_PREVIEW_LIMIT) : acts;
+        out.push('<section class="block"><div class="bh"><h2>Activity</h2><span class="bn">' + acts.length + '</span></div>' +
+          '<div class="group"><ul class="act-list' + (actsExpanded ? ' expanded' : '') + '">');
+        for (var ai = 0; ai < visibleActs.length; ai++) {
+          var ac = visibleActs[ai];
           var atm = dateParts(ac.at);
+          var actStat = (isEditActivity(ac.label) && ac.detail) ? lookupDiffStatForActivity(ac.detail) : null;
+          var actStatHtml = formatDeltaHtml(actStat, "act-stat");
           out.push('<li><span class="act-dot" data-st="' + esc(ac.status || "ok") + '"></span>' +
-            '<span class="act-lbl">' + esc(ac.label || "tool") + '</span>' +
+            '<span class="act-lbl">' + esc(formatActivityLabel(ac.label)) + '</span>' +
             (ac.detail ? '<span class="act-det" title="' + esc(ac.detail) + '">' + esc(ac.detail) + '</span>' : '') +
-            (atm ? '<span class="act-tm">' + esc(atm.text) + '</span>' : '') +
+            ((actStatHtml || atm) ? '<span class="act-right">' + actStatHtml + (atm ? '<span class="act-tm">' + esc(atm.text) + '</span>' : '') + '</span>' : '') +
             '</li>');
         }
-        out.push('</ul></div></section>');
+        out.push('</ul>');
+        if (canToggleActs) {
+          out.push('<div class="act-more-row"><button type="button" class="act-more-btn" data-toggle-activities="' + esc(r.session_id) + '" aria-expanded="' + (actsExpanded ? "true" : "false") + '">' +
+            (actsExpanded ? 'Show less' : ('Show ' + (acts.length - ACTIVITY_PREVIEW_LIMIT) + ' more')) +
+            '</button></div>');
+        }
+        out.push('</div></section>');
       }
 
       var checks = r.checks || [];
-      out.push('<section class="block"><div class="bh"><h2>Checks</h2><span class="bn">' + checks.length + '</span></div>');
       if (checks.length) {
+        out.push('<section class="block"><div class="bh"><h2>Checks</h2><span class="bn">' + checks.length + '</span></div>');
         out.push('<div class="group"><ul class="checks">');
         for (var j = 0; j < checks.length; j++) {
           var c = checks[j];
           var ek = String(c.status || "").indexOf("fail") >= 0 ? "fail"
             : (String(c.status || "").indexOf("pass") >= 0 ? "pass" : "unclear");
           var fkey = (c.freshness || "").toLowerCase();
-          var label = c.status_label || c.status || "Unclear";
-          if (c.asserted && fkey !== "stale") {
-            label = ek === "pass" ? "Agent-claimed pass" : (ek === "fail" ? "Agent-claimed failure" : "Agent-claimed result");
+          if (ek === "unclear" && (fkey === "stale" || c.status === "stale")) {
+            if (typeof c.failed === "number" && c.failed > 0) ek = "fail";
+            else if (typeof c.passed === "number" && c.passed > 0 && !(c.failed > 0)) ek = "pass";
           }
-          var fresh = c.freshness_label || c.freshness || "Unknown";
-          if (fkey === "stale" && label === "Stale") {
-            fresh = "After later edit";
+          var baseLabel = c.status_label || c.status || "Unclear";
+          if (c.asserted) {
+            baseLabel = ek === "pass" ? "Agent-claimed pass" : (ek === "fail" ? "Agent-claimed failure" : "Agent-claimed result");
+          } else if (baseLabel === "Stale") {
+            baseLabel = ek === "pass" ? "Observed pass" : (ek === "fail" ? "Observed failure" : "Unclear");
           }
+          var label = fkey === "stale" ? (baseLabel + " · stale") : baseLabel;
+          var isStale = fkey === "stale";
+          var isCurrent = fkey === "current" || fkey === "fresh" || String(c.freshness_label || "").toLowerCase() === "current";
+          var freshTxt = isStale ? "After edit" : (isCurrent ? "Current" : (c.freshness_label || c.freshness || "Unknown"));
+          var freshTitle = isStale ? "Changed after check" : (isCurrent ? "Current relative to observed changes" : (c.freshness_label || c.freshness || "Unknown"));
           var cRunner = c.runner && c.runner !== "agent-asserted" ? String(c.runner).trim() : "";
           var cCnt = formatCheckCounts(c);
+          var showProv = !!(c.asserted && label.indexOf("Agent-claimed") !== 0);
           out.push('<li>' +
             '<span class="ev-wrap"><span class="ev" data-e="' + ek + '"><i></i>' + esc(label) + '</span>' +
             (cRunner ? '<span class="cmeta">' + esc(cRunner) + '</span>' : '') +
             (cCnt ? '<span class="ccounts">' + esc(cCnt) + '</span>' : '') +
             '</span>' +
-            '<span class="freshcell" data-f="' + esc(fkey) + '">' + esc(fresh) + '</span>' +
-            (c.asserted ? '<span class="prov" title="Provenance: agent-asserted, not an observer fact">agent-asserted</span>' : '<span></span>') +
+            '<span class="check-right">' +
+            (showProv ? '<span class="prov" title="Provenance: agent-asserted, not an observer fact">agent-asserted</span>' : '') +
+            '<span class="freshcell" data-f="' + esc(fkey) + '" title="' + esc(freshTitle) + '">' + esc(freshTxt) + '</span>' +
+            '</span>' +
             '</li>');
         }
-        out.push('</ul></div>');
-      } else {
-        out.push('<div class="group"><p class="empty-row">No check observed.</p></div>');
+        out.push('</ul></div></section>');
       }
-      out.push('</section>');
 
-      var unknowns = r.unknowns || [];
-      if (unknowns.length) {
-        out.push('<section class="block"><div class="bh"><h2>Unknowns</h2><span class="bn">' + unknowns.length + '</span></div>');
+      var rawUnknowns = r.unknowns || [];
+      var filteredUnknowns = [];
+      for (var k = 0; k < rawUnknowns.length; k++) {
+        var origUnk = String(rawUnknowns[k] || "").trim();
+        if (!origUnk) continue;
+        if (/^No check observed in (the observed events|this session)\.?$/i.test(origUnk)) continue;
+        if (/^No workspace changes observed\.?$/i.test(origUnk)) continue;
+        var dispUnk = origUnk
+          .replace(/^Adapter health not observed; reported as unavailable\.?$/i, "Adapter health unavailable")
+          .replace(/^Workspace association not observed\.?$/i, "No workspace linked")
+          .replace(/^Evidence truncated: this receipt covers the latest (\d+) of (\d+) events; earlier events were not evaluated\.?$/i, "Latest $1 of $2 events")
+          .replace(/^Evidence truncated: this receipt covers the first (\d+) of (\d+) events; later events were not evaluated\.?$/i, "First $1 of $2 events");
+        filteredUnknowns.push({ text: dispUnk, title: origUnk });
+      }
+      if (filteredUnknowns.length) {
+        out.push('<section class="block"><div class="bh"><h2>Unknowns</h2><span class="bn">' + filteredUnknowns.length + '</span></div>');
         out.push('<ul class="unknowns">');
-        for (var k = 0; k < unknowns.length; k++) {
-          out.push('<li><span class="unk-dot"></span><span>' + esc(unknowns[k]) + '</span></li>');
+        for (var fk = 0; fk < filteredUnknowns.length; fk++) {
+          var u = filteredUnknowns[fk];
+          out.push('<li title="' + esc(u.title) + '"><span class="unk-dot"></span><span class="unk-txt">' + esc(u.text) + '</span></li>');
         }
         out.push('</ul></section>');
       }
 
-      var paths = r.changed_paths || [];
-      var diffByPath = {};
-      if (r.diff_stat && Array.isArray(r.diff_stat.files)) {
-        for (var di = 0; di < r.diff_stat.files.length; di++) {
-          var df = r.diff_stat.files[di];
-          if (df && df.path) diffByPath[df.path] = df;
-        }
-      }
-      var deltaHead = r.diff_stat && (r.diff_stat.added > 0 || r.diff_stat.deleted > 0)
-        ? ' <span class="diff-add">+' + esc(r.diff_stat.added) + '</span> <span class="diff-del">-' + esc(r.diff_stat.deleted) + '</span>'
-        : '';
-      out.push('<section class="block"><div class="bh"><h2>Changed paths</h2><span class="bn">' + paths.length + deltaHead + '</span></div>');
       if (paths.length) {
+        var deltaHead = r.diff_stat && (r.diff_stat.added > 0 || r.diff_stat.deleted > 0)
+          ? ' <span class="diff-add">+' + esc(r.diff_stat.added) + '</span> <span class="diff-del">-' + esc(r.diff_stat.deleted) + '</span>'
+          : '';
+        out.push('<section class="block"><div class="bh"><h2>Changed paths</h2><span class="bn">' + paths.length + deltaHead + '</span></div>');
         out.push('<div class="group"><ul class="paths">');
         for (var i = 0; i < paths.length; i++) {
           var sp = splitPath(paths[i]);
           var fstat = diffByPath[paths[i]];
-          var statHtml = fstat
-            ? (fstat.binary
-              ? '<span class="pstat">bin</span>'
-              : ((fstat.added > 0 || fstat.deleted > 0)
-                ? '<span class="pstat"><span class="diff-add">+' + esc(fstat.added) + '</span> <span class="diff-del">-' + esc(fstat.deleted) + '</span></span>'
-                : ''))
-            : '';
+          var statHtml = formatDeltaHtml(fstat, "pstat");
           var pKey = r.session_id + ":" + paths[i];
           var isPatchOpen = !!(fstat && fstat.patch && openPatches[pKey]);
           out.push('<li data-copy-path="' + esc(paths[i]) + '" title="Click to copy path: ' + esc(paths[i]) + '">' +
@@ -1901,31 +2391,41 @@ ul{list-style:none;margin:0;padding:0;}
             out.push('<li>' + formatPatchHtml(fstat.patch) + '</li>');
           }
         }
-        out.push('</ul></div>');
-      } else {
-        out.push('<div class="group"><p class="empty-row">No workspace changes observed.</p></div>');
+        out.push('</ul></div></section>');
       }
-      out.push('</section>');
     }
 
     out.push('</div></div>');
 
     if (r && active) {
-      var footModel = modelLabel ? (String(modelLabel).split("/").pop() || modelLabel) : "";
-      var hval = v.offlinePaused ? "unavailable" : (r.health || "unknown").toLowerCase();
-      var footHealth = v.offlinePaused ? "Observer offline · reconnecting" : ("Observer " + (r.health || "unknown"));
+      var modelInfo = formatModelLabel(modelLabel);
+      var footModel = modelInfo.short;
+      var rawH = String(r.health || "unknown").toLowerCase();
+      var hval = v.offlinePaused ? "unavailable" : rawH;
+      var fullHealth = v.offlinePaused ? "Observer offline · reconnecting" : ("Observer " + (r.health || "unknown"));
+      var shortHealth = v.offlinePaused
+        ? "Reconnecting"
+        : (rawH === "healthy" ? "Healthy" : (rawH === "unavailable" ? "Offline" : (rawH === "unknown" ? "Unknown" : (r.health || "Unknown"))));
+      var noCheckNote = (r.checks || []).length === 0 ? "No check observed" : "";
+      var metaParts = [];
+      if (footModel) {
+        metaParts.push('<b>' + esc(footModel) + '</b>');
+        if (hval !== "healthy") metaParts.push('<span> · ' + esc(shortHealth) + '</span>');
+      } else {
+        metaParts.push('<span>' + esc(shortHealth) + '</span>');
+      }
+      if (noCheckNote) metaParts.push('<span> · ' + esc(noCheckNote) + '</span>');
+      var metaTitle = fullHealth + (modelInfo.full && modelInfo.full !== footModel ? " · " + modelInfo.full : "") + (noCheckNote ? " · " + noCheckNote : "");
       var isDismissArmed = confirmDismissSid === active.session_id;
-      out.push('<div class="cf"><span class="cf-meta"><i class="cf-hdot" data-h="' + esc(hval) + '"></i>' +
-        (footModel
-          ? '<b>' + esc(footModel) + '</b>' + (hval !== "healthy" ? '<span> · ' + esc(footHealth) + '</span>' : '')
-          : '<span>' + esc(footHealth) + '</span>') +
+      out.push('<div class="cf"><span class="cf-meta" title="' + esc(metaTitle) + '"><i class="cf-hdot" data-h="' + esc(hval) + '"></i>' +
+        metaParts.join("") +
         '</span>' +
         '<div class="act-bar">' +
-        '<button type="button" class="act-btn primary" data-action="resume" data-sid="' + esc(active.session_id) + '" title="Copy agent resume prompt (C)">Copy Resume</button>' +
+        '<button type="button" class="act-btn primary" data-action="resume" data-sid="' + esc(active.session_id) + '" title="Copy agent resume prompt (C)">Resume</button>' +
         '<button type="button" class="act-btn" data-action="handoff" data-sid="' + esc(active.session_id) + '" title="Copy structured audit receipt">Receipt</button>' +
         '<button type="button" class="act-btn" data-action="open-ws" data-sid="' + esc(active.session_id) + '" title="Open workspace folder">Open</button>' +
         '<button type="button" class="act-btn' + (isDismissArmed ? ' warn' : '') + '" data-action="dismiss-session" data-sid="' + esc(active.session_id) + '" title="Remove session from local history">' + esc(isDismissArmed ? "Confirm?" : "Remove") + '</button>' +
-        (v.sessions.length > 1 ? '<button type="button" class="act-btn" data-action="clear-all" title="Clear all sessions">' + esc(confirmClearArmed ? "Confirm?" : "Clear all") + '</button>' : '') +
+        (v.sessions.length > 1 ? '<button type="button" class="act-btn' + (confirmClearArmed ? ' warn' : '') + '" data-action="clear-all" title="Clear all sessions">' + esc(confirmClearArmed ? "Confirm?" : "Clear") + '</button>' : '') +
         '</div></div>');
     }
 
@@ -1950,199 +2450,230 @@ ul{list-style:none;margin:0;padding:0;}
     return clamp(Math.ceil(h), EXPANDED_MIN_H, EXPANDED_MAX_H);
   }
 
-  function bindDetailEvents() {
-    var head = detail.querySelector('[data-action="head"]');
-    if (head) {
-      head.addEventListener("click", function (e) {
-        if (e.target.closest("button")) return;
+  function removeSessionConfirmed(dsid) {
+    if (!dsid) return;
+    if (confirmDismissSid !== dsid) {
+      clearConfirmTimers();
+      confirmClearArmed = false;
+      confirmDismissSid = dsid;
+      renderDetail(view, false, false, false);
+      confirmDismissTimer = setTimeout(function () {
+        confirmDismissTimer = 0;
+        if (confirmDismissSid === dsid) {
+          confirmDismissSid = "";
+          if (expanded) renderDetail(view, false, false, false);
+        }
+      }, 3000);
+      return;
+    }
+    resetConfirmState();
+    selectionGen++;
+    ipc("delete_session", { session_id: dsid }).then(function (r) {
+      if (r && r.ok) {
+        selectionGen++;
+        var remaining = (view.sessions || []).filter(function (s) { return s.session_id !== dsid; });
+        if (selectedSessionId === dsid) selectedSessionId = null;
+        if (!remaining.length) setExpanded(false);
+        poll(true);
+      } else if (expanded) {
+        renderDetail(view, false, false, false);
+      }
+    }, function () {
+      if (expanded) renderDetail(view, false, false, false);
+    });
+  }
+
+  var detailEventsBound = false;
+  function bindDetailDelegatedEvents() {
+    if (detailEventsBound) return;
+    detailEventsBound = true;
+    detail.addEventListener("click", function (e) {
+      var target = e.target;
+      if (!target || !target.closest) return;
+
+      var closeBtn = target.closest('[data-action="close"]');
+      if (closeBtn) {
+        e.stopPropagation();
+        prefsOpen = false;
         setExpanded(false);
-      });
-    }
-    var closeBtn = detail.querySelector('[data-action="close"]');
-    if (closeBtn) {
-      closeBtn.addEventListener("click", function (e) { e.stopPropagation(); prefsOpen = false; setExpanded(false); });
-    }
-    var prefsBtn = detail.querySelector('[data-action="toggle-prefs"]');
-    if (prefsBtn) {
-      prefsBtn.addEventListener("click", function (e) {
+        return;
+      }
+      var prefsBtn = target.closest('[data-action="toggle-prefs"]');
+      if (prefsBtn) {
         e.stopPropagation();
         prefsOpen = !prefsOpen;
         if (prefsOpen) postType("awr-shell-cmd", { cmd: "refresh_shell_state" });
-        renderDetail(view, false, false);
-      });
-    }
-    var shellCmdBtns = detail.querySelectorAll("[data-shell-cmd]");
-    for (var sci = 0; sci < shellCmdBtns.length; sci++) {
-      shellCmdBtns[sci].addEventListener("click", function (e) {
+        renderDetail(view, false, false, false);
+        return;
+      }
+      var shellCmdBtn = target.closest("[data-shell-cmd]");
+      if (shellCmdBtn) {
         e.stopPropagation();
-        var cmdName = e.currentTarget.getAttribute("data-shell-cmd");
+        var cmdName = shellCmdBtn.getAttribute("data-shell-cmd");
         if (cmdName) postType("awr-shell-cmd", { cmd: cmdName });
-      });
-    }
-    var sidBtn = detail.querySelector("[data-copy-sid]");
-    if (sidBtn) {
-      sidBtn.addEventListener("click", function (e) {
+        return;
+      }
+      var sidBtn = target.closest("[data-copy-sid]");
+      if (sidBtn) {
         e.stopPropagation();
         var full = sidBtn.getAttribute("data-copy-sid") || "";
         var txtNode = sidBtn.querySelector(".sid-txt");
         copyText(full, sidBtn, txtNode, txtNode ? txtNode.textContent : shortId(full));
-      });
-    }
-    var tabs = detail.querySelectorAll("[data-session-id]");
-    for (var i = 0; i < tabs.length; i++) {
-      tabs[i].addEventListener("click", function (e) {
+        return;
+      }
+      var tabBtn = target.closest("[data-session-id]");
+      if (tabBtn) {
         e.stopPropagation();
-        var id = e.currentTarget.getAttribute("data-session-id");
+        var id = tabBtn.getAttribute("data-session-id");
         if (id) selectSession(id);
-      });
-      tabs[i].addEventListener("keydown", function (e) {
-        var idx = Array.prototype.indexOf.call(tabs, e.currentTarget);
-        var nextIdx = -1;
-        if (e.key === "ArrowRight") nextIdx = (idx + 1) % tabs.length;
-        else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + tabs.length) % tabs.length;
-        else if (e.key === "Home") nextIdx = 0;
-        else if (e.key === "End") nextIdx = tabs.length - 1;
-        if (nextIdx >= 0) {
-          e.preventDefault();
-          var targetTab = tabs[nextIdx];
-          var tid = targetTab.getAttribute("data-session-id");
-          if (tid) selectSession(tid);
-          try { targetTab.focus({ preventScroll: true }); } catch (err) { targetTab.focus(); }
-        }
-      });
-    }
-    var patchBtns = detail.querySelectorAll("[data-toggle-patch]");
-    for (var pi = 0; pi < patchBtns.length; pi++) {
-      patchBtns[pi].addEventListener("click", function (e) {
+        return;
+      }
+      var dismissTabBtn = target.closest("[data-dismiss-sid]");
+      if (dismissTabBtn) {
         e.stopPropagation();
-        var pk = e.currentTarget.getAttribute("data-toggle-patch");
+        removeSessionConfirmed(dismissTabBtn.getAttribute("data-dismiss-sid"));
+        return;
+      }
+      var patchBtn = target.closest("[data-toggle-patch]");
+      if (patchBtn) {
+        e.stopPropagation();
+        var pk = patchBtn.getAttribute("data-toggle-patch");
         if (!pk) return;
         openPatches[pk] = !openPatches[pk];
         lastDetailKey = "";
-        renderDetail(view, false, false);
-      });
-    }
-    var pathRows = detail.querySelectorAll("[data-copy-path]");
-    for (var j = 0; j < pathRows.length; j++) {
-      pathRows[j].addEventListener("click", function (e) {
-        if (e.target.closest("[data-toggle-patch]")) return;
-        e.stopPropagation();
-        var row = e.currentTarget;
-        copyText(row.getAttribute("data-copy-path") || "", row);
-      });
-    }
-    var archToggle = detail.querySelector('[data-action="toggle-archive"]');
-    if (archToggle) {
-      archToggle.addEventListener("click", function (e) {
-        e.stopPropagation();
-        showArchived = !showArchived;
-        renderDetail(view, false, false);
-      });
-    }
-    function removeSessionConfirmed(dsid, btn, armedLabel) {
-      if (!dsid) return;
-      if (confirmDismissSid !== dsid) {
-        confirmDismissSid = dsid;
-        if (btn) {
-          btn.textContent = armedLabel || "Confirm?";
-          btn.classList.add("warn");
-        }
-        setTimeout(function () {
-          if (confirmDismissSid === dsid) {
-            confirmDismissSid = "";
-            renderDetail(view, false, false);
-          }
-        }, 3000);
+        renderDetail(view, false, false, false);
         return;
       }
-      confirmDismissSid = "";
-      ipc("delete_session", { session_id: dsid }).then(function (r) {
-        if (r && r.ok) {
-          var remaining = (view.sessions || []).filter(function (s) { return s.session_id !== dsid; });
-          if (selectedSessionId === dsid) selectedSessionId = null;
-          if (!remaining.length) setExpanded(false);
-          poll(true);
-        }
-      }, function () {});
-    }
-    var dismissTabBtns = detail.querySelectorAll("[data-dismiss-sid]");
-    for (var di = 0; di < dismissTabBtns.length; di++) {
-      dismissTabBtns[di].addEventListener("click", function (e) {
+      var actToggleBtn = target.closest("[data-toggle-activities]");
+      if (actToggleBtn) {
         e.stopPropagation();
-        var btn = e.currentTarget;
-        removeSessionConfirmed(btn.getAttribute("data-dismiss-sid"), btn, "?");
-      });
-    }
-    var resumeBtn = detail.querySelector('[data-action="resume"]');
-    if (resumeBtn) {
-      resumeBtn.addEventListener("click", function (e) {
+        var asid = actToggleBtn.getAttribute("data-toggle-activities");
+        if (!asid) return;
+        showAllActivities[asid] = !showAllActivities[asid];
+        lastDetailKey = "";
+        renderDetail(view, false, false, false);
+        return;
+      }
+      var saysToggleBtn = target.closest("[data-toggle-says]");
+      if (saysToggleBtn) {
         e.stopPropagation();
-        var sid = resumeBtn.getAttribute("data-sid");
-        if (!sid) return;
-        triggerCopyResume(sid, resumeBtn);
-      });
-    }
-    var handoffBtn = detail.querySelector('[data-action="handoff"]');
-    if (handoffBtn) {
-      handoffBtn.addEventListener("click", function (e) {
+        var ssid = saysToggleBtn.getAttribute("data-toggle-says");
+        if (!ssid) return;
+        showFullSays[ssid] = !showFullSays[ssid];
+        lastDetailKey = "";
+        renderDetail(view, false, false, false);
+        return;
+      }
+      var pathRow = target.closest("[data-copy-path]");
+      if (pathRow) {
         e.stopPropagation();
-        var sid = handoffBtn.getAttribute("data-sid");
-        if (!sid) return;
-        triggerCopyHandoff(sid, handoffBtn);
-      });
-    }
-    var openBtn = detail.querySelector('[data-action="open-ws"]');
-    if (openBtn) {
-      openBtn.addEventListener("click", function (e) {
+        copyText(pathRow.getAttribute("data-copy-path") || "", pathRow);
+        return;
+      }
+      var archToggle = target.closest('[data-action="toggle-archive"]');
+      if (archToggle) {
         e.stopPropagation();
-        var sid = openBtn.getAttribute("data-sid");
-        if (!sid) return;
-        ipc("open_workspace", { session_id: sid }).then(function (r) {
+        showArchived = !showArchived;
+        renderDetail(view, false, false, false);
+        return;
+      }
+      var resumeBtn = target.closest('[data-action="resume"]');
+      if (resumeBtn) {
+        e.stopPropagation();
+        var rsid = resumeBtn.getAttribute("data-sid");
+        if (rsid) triggerCopyResume(rsid, resumeBtn);
+        return;
+      }
+      var handoffBtn = target.closest('[data-action="handoff"]');
+      if (handoffBtn) {
+        e.stopPropagation();
+        var hsid = handoffBtn.getAttribute("data-sid");
+        if (hsid) triggerCopyHandoff(hsid, handoffBtn);
+        return;
+      }
+      var openBtn = target.closest('[data-action="open-ws"]');
+      if (openBtn) {
+        e.stopPropagation();
+        var osid = openBtn.getAttribute("data-sid");
+        if (!osid) return;
+        ipc("open_workspace", { session_id: osid }).then(function (r) {
           if (r && r.ok) {
             openBtn.textContent = "Opened";
             openBtn.classList.add("ok");
             setTimeout(function () { openBtn.textContent = "Open"; openBtn.classList.remove("ok"); }, 1200);
           } else {
-            openBtn.textContent = "No dir";
+            openBtn.textContent = "Folder unavailable";
             openBtn.classList.add("warn");
             setTimeout(function () { openBtn.textContent = "Open"; openBtn.classList.remove("warn"); }, 1400);
           }
         }, function () {});
-      });
-    }
-    var dismissSessBtn = detail.querySelector('[data-action="dismiss-session"]');
-    if (dismissSessBtn) {
-      dismissSessBtn.addEventListener("click", function (e) {
+        return;
+      }
+      var dismissSessBtn = target.closest('[data-action="dismiss-session"]');
+      if (dismissSessBtn) {
         e.stopPropagation();
-        removeSessionConfirmed(dismissSessBtn.getAttribute("data-sid"), dismissSessBtn, "Confirm?");
-      });
-    }
-    var clearAllBtn = detail.querySelector('[data-action="clear-all"]');
-    if (clearAllBtn) {
-      clearAllBtn.addEventListener("click", function (e) {
+        removeSessionConfirmed(dismissSessBtn.getAttribute("data-sid"));
+        return;
+      }
+      var clearAllBtn = target.closest('[data-action="clear-all"]');
+      if (clearAllBtn) {
         e.stopPropagation();
         if (!confirmClearArmed) {
+          clearConfirmTimers();
+          confirmDismissSid = "";
           confirmClearArmed = true;
-          clearAllBtn.textContent = "Confirm?";
-          clearAllBtn.classList.add("warn");
-          setTimeout(function () {
+          renderDetail(view, false, false, false);
+          confirmClearTimer = setTimeout(function () {
+            confirmClearTimer = 0;
             if (confirmClearArmed) {
               confirmClearArmed = false;
-              renderDetail(view, false, false);
+              if (expanded) renderDetail(view, false, false, false);
             }
           }, 3000);
           return;
         }
-        confirmClearArmed = false;
+        resetConfirmState();
+        selectionGen++;
         ipc("delete_all_local_history", {}).then(function (r) {
           if (r && r.ok) {
+            selectionGen++;
             selectedSessionId = null;
             setExpanded(false);
             poll(true);
+          } else if (expanded) {
+            renderDetail(view, false, false, false);
           }
-        }, function () {});
-      });
-    }
+        }, function () {
+          if (expanded) renderDetail(view, false, false, false);
+        });
+        return;
+      }
+      var head = target.closest('[data-action="head"]');
+      if (head && !target.closest("button")) {
+        setExpanded(false);
+      }
+    });
+    detail.addEventListener("keydown", function (e) {
+      var target = e.target;
+      if (!target || !target.closest) return;
+      var curTab = target.closest("[data-session-id]");
+      if (!curTab) return;
+      var tabs = detail.querySelectorAll("[data-session-id]");
+      var idx = Array.prototype.indexOf.call(tabs, curTab);
+      if (idx < 0) return;
+      var nextIdx = -1;
+      if (e.key === "ArrowRight") nextIdx = (idx + 1) % tabs.length;
+      else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + tabs.length) % tabs.length;
+      else if (e.key === "Home") nextIdx = 0;
+      else if (e.key === "End") nextIdx = tabs.length - 1;
+      if (nextIdx >= 0) {
+        e.preventDefault();
+        var targetTab = tabs[nextIdx];
+        var tid = targetTab.getAttribute("data-session-id");
+        if (tid) selectSession(tid);
+        try { targetTab.focus({ preventScroll: true }); } catch (err) { targetTab.focus(); }
+      }
+    });
   }
 
   function triggerCopyResume(sid, btn) {
@@ -2151,7 +2682,7 @@ ul{list-style:none;margin:0;padding:0;}
       if (!text) return;
       if (btn) {
         btn.classList.add("ok");
-        copyText(text, btn, btn, "Copy Resume");
+        copyText(text, btn, btn, "Resume");
         setTimeout(function () { btn.classList.remove("ok"); }, 1200);
       } else {
         copyText(text, null, null, "");
@@ -2173,9 +2704,162 @@ ul{list-style:none;margin:0;padding:0;}
     }, function () {});
   }
 
+  var lastBlockPulseAt = Object.create(null);
+
+  function blockKeyOf(el, idx) {
+    var explicit = el.getAttribute && el.getAttribute("data-block-key");
+    if (explicit) return explicit;
+    if (el.classList.contains("wait-card") || (el.querySelector && el.querySelector(".wait-card"))) return "wait";
+    if (el.classList.contains("fail-card") || (el.querySelector && el.querySelector(".fail-card"))) return "fail";
+    if (el.classList.contains("now-card") || (el.querySelector && el.querySelector(".now-card"))) return "now";
+    if (el.classList.contains("says-card") || (el.querySelector && el.querySelector(".says-card"))) return "says";
+    if (el.classList.contains("notice")) return "notice";
+    var h = el.querySelector ? el.querySelector(".bh h2") : null;
+    if (h && h.textContent) return "h:" + h.textContent.trim().toLowerCase();
+    return "b:" + idx;
+  }
+
+  function snapshotDetailBlocks() {
+    var map = Object.create(null);
+    var blocks = detail.querySelectorAll(".block, .notice");
+    for (var i = 0; i < blocks.length; i++) {
+      var el = blocks[i];
+      map[blockKeyOf(el, i)] = el.outerHTML || el.innerHTML || "";
+    }
+    return map;
+  }
+
+  function pulseBlockEl(el, key) {
+    if (reduced() || !el || !el.animate) return;
+    var nowMs = Date.now();
+    var rapid = lastBlockPulseAt[key] && (nowMs - lastBlockPulseAt[key]) < 160;
+    lastBlockPulseAt[key] = nowMs;
+    var fromOpacity = rapid ? 0.78 : 0.62;
+    var fromY = rapid ? "1px" : "2px";
+    var anim = el.animate([
+      { opacity: fromOpacity, transform: "translateY(" + fromY + ")" },
+      { opacity: 1, transform: "translateY(0px)" }
+    ], { duration: 160, easing: EASE_CSS, fill: "forwards" });
+    (function (node, a, k, ts) {
+      a.onfinish = function () {
+        node.style.opacity = "";
+        if (lastBlockPulseAt[k] === ts) delete lastBlockPulseAt[k];
+        try { a.cancel(); } catch (e) {}
+      };
+    })(el, anim, key, nowMs);
+    detailAnims.push(anim);
+  }
+
+  function animateChangedDetailBlocks(prevMap) {
+    if (reduced() || !detail.animate) return;
+    var blocks = detail.querySelectorAll(".block, .notice");
+    for (var i = 0; i < blocks.length; i++) {
+      var el = blocks[i];
+      var key = blockKeyOf(el, i);
+      var curHtml = el.outerHTML || el.innerHTML || "";
+      if (prevMap && Object.prototype.hasOwnProperty.call(prevMap, key) && prevMap[key] === curHtml) {
+        continue;
+      }
+      pulseBlockEl(el, key);
+    }
+  }
+
+  function parseTemplateFragment(html) {
+    if (typeof document.createElement !== "function") return null;
+    var tpl = document.createElement("template");
+    if (!tpl || !tpl.content) return null;
+    tpl.innerHTML = html;
+    return tpl.content;
+  }
+
+  function patchRegion(oldParent, selector, newEl, refBefore) {
+    var oldEl = oldParent.querySelector(selector);
+    if (oldEl && newEl) {
+      if ((oldEl.outerHTML || "") === (newEl.outerHTML || "")) return oldEl;
+      oldParent.replaceChild(newEl, oldEl);
+      return newEl;
+    }
+    if (oldEl && !newEl) {
+      oldParent.removeChild(oldEl);
+      return null;
+    }
+    if (!oldEl && newEl) {
+      oldParent.insertBefore(newEl, refBefore || null);
+      return newEl;
+    }
+    return null;
+  }
+
+  function patchDetailInPlace(html, animate) {
+    var frag = parseTemplateFragment(html);
+    if (!frag) return false;
+    var curScroll = detail.querySelector(".exp-scroll");
+    var curInner = curScroll ? curScroll.querySelector(".inner") : null;
+    var curTop = detail.querySelector(".exp-top");
+    var newScroll = frag.querySelector(".exp-scroll");
+    var newInner = newScroll ? newScroll.querySelector(".inner") : null;
+    var newTop = frag.querySelector(".exp-top");
+    if (!curTop || !curScroll || !curInner || !newTop || !newScroll || !newInner) return false;
+
+    var savedFocus = captureDetailFocus();
+    var oldTabBar = detail.querySelector(".sess-bar");
+    var prevTabScrollLeft = oldTabBar ? oldTabBar.scrollLeft : 0;
+
+    patchRegion(detail, ".exp-top", newTop, oldTabBar || curScroll);
+    var newBar = frag.querySelector(".sess-bar");
+    var patchedBar = patchRegion(detail, ".sess-bar", newBar, curScroll);
+    if (patchedBar && patchedBar === newBar && prevTabScrollLeft > 0) {
+      patchedBar.scrollLeft = prevTabScrollLeft;
+    }
+    patchRegion(detail, ".cf", frag.querySelector(".cf"), null);
+
+    var existingByKey = Object.create(null);
+    var oldChildren = Array.prototype.slice.call(curInner.children || []);
+    for (var i = 0; i < oldChildren.length; i++) {
+      var oc = oldChildren[i];
+      existingByKey[blockKeyOf(oc, i)] = oc;
+    }
+    var newChildren = Array.prototype.slice.call(newInner.children || []);
+    var keptKeys = Object.create(null);
+    var changedEls = [];
+    for (var j = 0; j < newChildren.length; j++) {
+      var nc = newChildren[j];
+      var key = blockKeyOf(nc, j);
+      keptKeys[key] = true;
+      var match = existingByKey[key];
+      var cursor = curInner.children[j] || null;
+      if (match && (match.outerHTML || "") === (nc.outerHTML || "")) {
+        if (match !== cursor) curInner.insertBefore(match, cursor);
+      } else if (match) {
+        curInner.replaceChild(nc, match);
+        changedEls.push({ el: nc, key: key });
+      } else {
+        curInner.insertBefore(nc, cursor);
+        changedEls.push({ el: nc, key: key });
+      }
+    }
+    for (var rk in existingByKey) {
+      if (!keptKeys[rk] && existingByKey[rk].parentNode === curInner) {
+        curInner.removeChild(existingByKey[rk]);
+      }
+    }
+
+    if (animate && changedEls.length) {
+      killAnims(detailAnims);
+      for (var ci = 0; ci < changedEls.length; ci++) {
+        pulseBlockEl(changedEls[ci].el, changedEls[ci].key);
+      }
+    }
+    if (savedFocus && (!document.activeElement || !detail.contains(document.activeElement))) {
+      restoreDetailFocus(savedFocus);
+    }
+    return true;
+  }
+
   function animateDetailEntrance(delayMs) {
     if (reduced() || !detail.animate) return;
     killAnims(detailAnims);
+    lastBlockPulseAt = Object.create(null);
     var blocks = detail.querySelectorAll(".exp-top, .sess-bar, .block, .notice, .cf");
     for (var i = 0; i < blocks.length; i++) {
       var el = blocks[i];
@@ -2192,32 +2876,144 @@ ul{list-style:none;margin:0;padding:0;}
     }
   }
 
-  function renderDetail(v, animate, forceAnim) {
+  function hasSelectionInDetail() {
+    if (!window.getSelection) return false;
+    var sel = window.getSelection();
+    if (!sel || sel.isCollapsed || !String(sel).length) return false;
+    if (typeof sel.rangeCount === "number" && sel.rangeCount > 0) {
+      for (var i = 0; i < sel.rangeCount; i++) {
+        var range = sel.getRangeAt(i);
+        if (range && typeof range.intersectsNode === "function") {
+          try { if (range.intersectsNode(detail)) return true; } catch (e) {}
+        }
+      }
+    }
+    var a = sel.anchorNode, f = sel.focusNode;
+    return !!((a && detail.contains(a)) || (f && detail.contains(f)));
+  }
+
+  var FOCUS_ATTRS = [
+    "data-action",
+    "data-session-id",
+    "data-dismiss-sid",
+    "data-shell-cmd",
+    "data-copy-sid",
+    "data-toggle-patch",
+    "data-toggle-activities",
+    "data-toggle-says",
+    "data-copy-path"
+  ];
+  function captureDetailFocus() {
+    var ae = document.activeElement;
+    if (!ae || !detail.contains(ae)) return null;
+    for (var i = 0; i < FOCUS_ATTRS.length; i++) {
+      var attr = FOCUS_ATTRS[i];
+      if (ae.hasAttribute(attr)) {
+        return {
+          attr: attr,
+          val: ae.getAttribute(attr) || "",
+          sid: ae.getAttribute("data-sid")
+        };
+      }
+    }
+    return null;
+  }
+  function restoreDetailFocus(key) {
+    if (!key) return;
+    var candidates = detail.querySelectorAll("[" + key.attr + "]");
+    for (var i = 0; i < candidates.length; i++) {
+      var el = candidates[i];
+      if ((el.getAttribute(key.attr) || "") !== key.val) continue;
+      if (key.sid !== null && el.getAttribute("data-sid") !== key.sid) continue;
+      if (el.disabled) return;
+      try { el.focus({ preventScroll: true }); } catch (e) { try { el.focus(); } catch (e2) {} }
+      return;
+    }
+  }
+
+  function renderDetail(v, animate, forceAnim, fromPoll) {
+    reconcileConfirmState(v);
+    if (expanded && fromPoll && !forceAnim && hasSelectionInDetail()) {
+      deferredDetailRender = true;
+      return;
+    }
+    deferredDetailRender = false;
     var html = detailHTML(v);
     if (html === lastDetailKey && !forceAnim) {
       if (expanded) scheduleMetrics(false);
       return;
     }
-    lastDetailKey = html;
-    killAnims(detailAnims);
-    detail.innerHTML = html;
-    bindDetailEvents();
 
+    var nextActive = v.selected || v.priority;
+    var nextSid = nextActive ? String(nextActive.session_id || "") : "";
+    var isSameSession = expanded && !!nextSid && nextSid === lastRenderedDetailSid;
+    var keepScroll = isSameSession;
+    var runEntrance = !!forceAnim || (animate && !fromPoll && !isSameSession);
     var prevH = expandedH;
-    var scrollEl = detail.querySelector(".exp-scroll");
-    if (scrollEl && !LAZY_HOST) {
-      var headH = (detail.querySelector(".exp-top") || detail.querySelector(".exp-head") || {}).offsetHeight || 48;
-      var barH = (detail.querySelector(".sess-bar") || {}).offsetHeight || 0;
-      var cfH = (detail.querySelector(".cf") || {}).offsetHeight || 0;
-      scrollEl.style.maxHeight = Math.max(80, EXPANDED_MAX_H - headH - barH - cfH - expandedBorderY()) + "px";
+    var patched = false;
+
+    if (expanded && keepScroll && !forceAnim) {
+      patched = patchDetailInPlace(html, animate);
+      if (patched) {
+        lastDetailKey = html;
+        lastRenderedDetailSid = nextSid;
+      }
     }
+
+    if (!patched) {
+      var prevBlockMap = (expanded && animate && !runEntrance) ? snapshotDetailBlocks() : null;
+      var prevScrollTop = 0;
+      var prevTabScrollLeft = 0;
+      if (keepScroll) {
+        var oldScrollEl = detail.querySelector(".exp-scroll");
+        if (oldScrollEl) prevScrollTop = oldScrollEl.scrollTop;
+        var oldTabBar = detail.querySelector(".sess-bar");
+        if (oldTabBar) prevTabScrollLeft = oldTabBar.scrollLeft;
+      }
+      var savedFocus = expanded ? captureDetailFocus() : null;
+
+      lastDetailKey = html;
+      killAnims(detailAnims);
+      detail.innerHTML = html;
+
+      var scrollEl = detail.querySelector(".exp-scroll");
+      if (scrollEl && !LAZY_HOST) {
+        var headH = (detail.querySelector(".exp-top") || detail.querySelector(".exp-head") || {}).offsetHeight || 48;
+        var barH = (detail.querySelector(".sess-bar") || {}).offsetHeight || 0;
+        var cfH = (detail.querySelector(".cf") || {}).offsetHeight || 0;
+        scrollEl.style.maxHeight = Math.max(80, EXPANDED_MAX_H - headH - barH - cfH - expandedBorderY()) + "px";
+      }
+      lastRenderedDetailSid = nextSid;
+      if (keepScroll) {
+        if (scrollEl && prevScrollTop > 0) scrollEl.scrollTop = prevScrollTop;
+        var newTabBar = detail.querySelector(".sess-bar");
+        if (newTabBar && prevTabScrollLeft > 0) newTabBar.scrollLeft = prevTabScrollLeft;
+      }
+      if (expanded) restoreDetailFocus(savedFocus);
+
+      if (expanded) {
+        if (runEntrance) {
+          animateDetailEntrance(forceAnim ? 55 : 0);
+        } else if (animate) {
+          animateChangedDetailBlocks(prevBlockMap);
+        }
+      }
+    } else {
+      var patchedScrollEl = detail.querySelector(".exp-scroll");
+      if (patchedScrollEl && !LAZY_HOST) {
+        var pHeadH = (detail.querySelector(".exp-top") || detail.querySelector(".exp-head") || {}).offsetHeight || 48;
+        var pBarH = (detail.querySelector(".sess-bar") || {}).offsetHeight || 0;
+        var pCfH = (detail.querySelector(".cf") || {}).offsetHeight || 0;
+        patchedScrollEl.style.maxHeight = Math.max(80, EXPANDED_MAX_H - pHeadH - pBarH - pCfH - expandedBorderY()) + "px";
+      }
+    }
+
     expandedH = measureExpandedHeight();
 
     if (expanded) {
-      if (animate) animateDetailEntrance(forceAnim ? 55 : 0);
       if (Math.abs(expandedH - prevH) > 0.5) {
         scheduleMetrics(false);
-        springTo({ w: EXPANDED_W, h: expandedH, r: EXPANDED_R, s: 1, kw: 340, dw: 29, kh: 360, dh: 29 });
+        springTo({ w: currentExpandedW(), h: expandedH, r: EXPANDED_R, s: 1, kw: 340, dw: 29, kh: 360, dh: 29 });
       }
       postKind("awr-notch-detail", detail.innerText);
     }
@@ -2232,7 +3028,7 @@ ul{list-style:none;margin:0;padding:0;}
   }
   function sendMetrics(immediate) {
     var payload = {
-      width: EXPANDED_W,
+      width: currentExpandedW(),
       height: expandedH,
       collapsedWidth: collapsedW,
       collapsedHeight: COLLAPSED_H,
@@ -2385,9 +3181,24 @@ ul{list-style:none;margin:0;padding:0;}
   }
 
   function setExpanded(next) {
-    if (!next) prefsOpen = false;
+    if (!next) {
+      prefsOpen = false;
+      resetConfirmState();
+      deferredDetailRender = false;
+      lastRenderedDetailSid = "";
+      lastBlockPulseAt = Object.create(null);
+    }
     if (LAZY_HOST) {
       if (!next) {
+        openPatches = {};
+        showAllActivities = Object.create(null);
+        showFullSays = Object.create(null);
+        var scLazy = detail.querySelector(".exp-scroll");
+        if (scLazy) scLazy.scrollTop = 0;
+        var sbLazy = detail.querySelector(".sess-bar");
+        if (sbLazy) sbLazy.scrollLeft = 0;
+        expanded = false;
+        lastDetailKey = null;
         postType("awr-notch-collapse", { immediate: true });
         return;
       }
@@ -2395,7 +3206,7 @@ ul{list-style:none;margin:0;padding:0;}
       notch.classList.add("open");
       detail.setAttribute("aria-hidden", "false");
       try { detail.inert = false; } catch (e) {}
-      renderDetail(view, false, false);
+      renderDetail(view, false, false, false);
       scheduleMetrics(true);
       return;
     }
@@ -2410,10 +3221,10 @@ ul{list-style:none;margin:0;padding:0;}
     updateAria(strip.getAttribute("aria-label") || "");
 
     if (expanded) {
-      renderDetail(view, true, true);
-      postType("awr-notch-expand", { width: EXPANDED_W, height: expandedH });
+      renderDetail(view, true, true, false);
+      postType("awr-notch-expand", { width: currentExpandedW(), height: expandedH });
       springTo({
-        w: EXPANDED_W, h: expandedH, r: EXPANDED_R, s: 1,
+        w: currentExpandedW(), h: expandedH, r: EXPANDED_R, s: 1,
         impulseS: 0.22,
         kw: 360, dw: 28.5,
         kh: 380, dh: 27.5,
@@ -2422,6 +3233,8 @@ ul{list-style:none;margin:0;padding:0;}
     } else {
       var sc = detail.querySelector(".exp-scroll");
       if (sc) sc.scrollTop = 0;
+      var sb = detail.querySelector(".sess-bar");
+      if (sb) sb.scrollLeft = 0;
       killAnims(detailAnims);
       if (!reduced() && detail.animate) {
         var outAnim = detail.animate([
@@ -2440,14 +3253,14 @@ ul{list-style:none;margin:0;padding:0;}
     }
   }
 
-  function applyView(next, animate) {
+  function applyView(next, animate, fromPoll) {
     var sig = viewFingerprint(next);
     var changed = sig !== lastDataSig;
     lastDataSig = sig;
     view = next;
     renderLine(view, animate);
     if (expanded) {
-      if (changed) renderDetail(view, animate, false);
+      if (changed || (fromPoll && deferredDetailRender)) renderDetail(view, animate, false, !!fromPoll);
     } else if (changed) {
       lastDetailKey = null;
       detail.innerHTML = detailHTML(view);
@@ -2472,14 +3285,18 @@ ul{list-style:none;margin:0;padding:0;}
   }
 
   function selectSession(sessionId) {
+    resetConfirmState();
     selectedSessionId = sessionId;
+    var gen = ++selectionGen;
     var target = activeSessionOf(view.sessions);
     if (!target) return;
     ipc("get_receipt", { session_id: target.session_id }).then(function (r) {
+      if (gen !== selectionGen) return;
       var receipt = r && r.ok ? r.result : null;
-      applyView(sessionsView(view.sessions, receipt, target), true);
+      applyView(sessionsView(view.sessions, receipt, target), true, false);
     }, function () {
-      applyView(sessionsView(view.sessions, null, target), true);
+      if (gen !== selectionGen) return;
+      applyView(sessionsView(view.sessions, null, target), true, false);
     });
   }
 
@@ -2515,16 +3332,23 @@ ul{list-style:none;margin:0;padding:0;}
   function poll(animate) {
     if (pollBusy) { pollQueued = true; return Promise.resolve(); }
     pollBusy = true;
+    var genAtStart = selectionGen;
     return ipc("list_sessions", { limit: 50 }).then(function (list) {
       if (!list || list.ok !== true) throw new Error("daemon error");
       offlineStreak = 0;
       var sessions = list.result || [];
+      if (genAtStart !== selectionGen) {
+        pollQueued = true;
+        finishPoll();
+        return;
+      }
       var parts = partitionSessions(sessions);
       var pri = parts.live.length ? parts.live[0] : (parts.sorted.length ? parts.sorted[0] : null);
       if (!pri) {
         selectedSessionId = null;
+        resetConfirmState();
         finishPoll();
-        applyView(sessionsView(sessions, null, null), animate);
+        applyView(sessionsView(sessions, null, null), animate, true);
         scheduleNextPoll();
         return;
       }
@@ -2534,6 +3358,11 @@ ul{list-style:none;margin:0;padding:0;}
         ? ipc("get_receipt", { session_id: sel.session_id })
         : fetchLine;
       return Promise.all([fetchLine, fetchDetail]).then(function (res) {
+        if (genAtStart !== selectionGen) {
+          pollQueued = true;
+          finishPoll();
+          return;
+        }
         var rPri = res[0] && res[0].ok ? res[0].result : null;
         var rSel = res[1] && res[1].ok ? res[1].result : null;
         finishPoll();
@@ -2559,7 +3388,7 @@ ul{list-style:none;margin:0;padding:0;}
           receipt: rPri
         }, animate);
         if (expanded) {
-          if (changed) renderDetail(nextView, animate, false);
+          if (changed || deferredDetailRender) renderDetail(nextView, animate, false, true);
         } else if (changed) {
           lastDetailKey = null;
           detail.innerHTML = detailHTML(nextView);
@@ -2570,11 +3399,21 @@ ul{list-style:none;margin:0;padding:0;}
         if (changed) scheduleMetrics(false);
         scheduleNextPoll();
       }, function () {
+        if (genAtStart !== selectionGen) {
+          pollQueued = true;
+          finishPoll();
+          return;
+        }
         finishPoll();
-        applyView(sessionsView(sessions, null, sel), animate);
+        applyView(sessionsView(sessions, null, sel), animate, true);
         scheduleNextPoll();
       });
     }).catch(function () {
+      if (genAtStart !== selectionGen) {
+        pollQueued = true;
+        finishPoll();
+        return;
+      }
       finishPoll();
       offlineStreak = Math.min(offlineStreak + 1, 6);
       var kept = view && view.kind === "live" ? (view.selected || view.priority) : null;
@@ -2589,9 +3428,9 @@ ul{list-style:none;margin:0;padding:0;}
           selected: view.selected,
           receipt: view.receipt,
           offlinePaused: true
-        }, animate);
+        }, false, true);
       } else {
-        applyView({ kind: "unreachable", sessions: [], priority: null, selected: null, receipt: null }, animate);
+        applyView({ kind: "unreachable", sessions: [], priority: null, selected: null, receipt: null }, animate, true);
       }
       scheduleNextPoll();
     });
@@ -2630,7 +3469,10 @@ ul{list-style:none;margin:0;padding:0;}
   });
   peekEl.addEventListener("click", function (e) {
     if (e.target.closest('[data-action="dismiss-peek"]')) return;
-    if (peekData && peekData.session_id) selectedSessionId = peekData.session_id;
+    if (peekData && peekData.session_id) {
+      selectedSessionId = peekData.session_id;
+      selectionGen++;
+    }
     setExpanded(true);
   });
   strip.addEventListener("pointerdown", function () {
@@ -2647,14 +3489,17 @@ ul{list-style:none;margin:0;padding:0;}
   });
   document.addEventListener("keydown", function (e) {
     if (e.key === "Escape") {
-      confirmClearArmed = false;
-      confirmDismissSid = "";
+      resetConfirmState();
       if (expanded) {
         setExpanded(false);
-        try { strip.focus({ preventScroll: true }); } catch (err) { strip.focus(); }
+        if (!LAZY_HOST) {
+          try { strip.focus({ preventScroll: true }); } catch (err) { strip.focus(); }
+        }
       } else if (peeking) {
         dismissPeek(true);
-        try { strip.focus({ preventScroll: true }); } catch (err) { strip.focus(); }
+        if (!LAZY_HOST) {
+          try { strip.focus({ preventScroll: true }); } catch (err) { strip.focus(); }
+        }
       }
     } else if (expanded && (e.key === "c" || e.key === "C") && !e.ctrlKey && !e.metaKey && !e.altKey) {
       var selText = window.getSelection ? String(window.getSelection()) : "";
@@ -2673,24 +3518,51 @@ ul{list-style:none;margin:0;padding:0;}
   document.addEventListener("visibilitychange", function () {
     if (!document.hidden) poll(true);
   });
+  document.addEventListener("selectionchange", function () {
+    if (deferredDetailRender && expanded && !hasSelectionInDetail()) {
+      deferredDetailRender = false;
+      renderDetail(view, false, false, false);
+    }
+  });
+  window.addEventListener("resize", function () {
+    if (!LAZY_HOST && !IS_NATIVE_HOST) applyViewportBounds();
+  });
 
   if (window.chrome && window.chrome.webview && window.chrome.webview.addEventListener) {
     window.chrome.webview.addEventListener("message", function (ev) {
       var d = ev.data;
       if (typeof d === "string") { try { d = JSON.parse(d); } catch (e) { return; } }
-      if (!d) return;
+      if (!d || typeof d !== "object") return;
       if (d.type === "awr-glass") {
         rootEl.classList.toggle("awr-solid", d.rung === "page");
         rootEl.classList.toggle("awr-glass-native", d.rung === "dwm-acrylic" || d.rung === "accent-acrylic");
       } else if (d.type === "awr-native-select" && LAZY_HOST) {
-        if (d.sid) selectedSessionId = d.sid;
+        var selMaxH = Number(d.maxh != null ? d.maxh : d.maxH);
+        var selMaxW = Number(d.maxw != null ? d.maxw : d.maxW);
+        if ((isFinite(selMaxH) && selMaxH > 0) || (isFinite(selMaxW) && selMaxW > 0)) {
+          applyViewportBounds(
+            isFinite(selMaxH) && selMaxH > 0 ? selMaxH : undefined,
+            isFinite(selMaxW) && selMaxW > 0 ? selMaxW : undefined
+          );
+        }
+        if (typeof d.sid === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(d.sid)) {
+          selectedSessionId = d.sid;
+          selectionGen++;
+        }
         setExpanded(true);
         poll(true);
+      } else if (d.type === "awr-viewport") {
+        var vpMaxH = Number(d.maxh != null ? d.maxh : d.maxH);
+        var vpMaxW = Number(d.maxw != null ? d.maxw : d.maxW);
+        applyViewportBounds(
+          isFinite(vpMaxH) && vpMaxH > 0 ? vpMaxH : undefined,
+          isFinite(vpMaxW) && vpMaxW > 0 ? vpMaxW : undefined
+        );
       } else if (d.type === "awr-daemon-updated") {
         poll(true);
       } else if (d.type === "awr-shell-state") {
         shellState = d;
-        if (expanded) renderDetail(view, false, false);
+        if (expanded) renderDetail(view, false, false, !prefsOpen);
       }
     });
   }
@@ -2702,6 +3574,8 @@ ul{list-style:none;margin:0;padding:0;}
   }
 
   function boot() {
+    bindDetailDelegatedEvents();
+    applyViewportBounds();
     if (LAZY_HOST) {
       expanded = true;
       notch.classList.add("open");
@@ -2726,7 +3600,7 @@ ul{list-style:none;margin:0;padding:0;}
         var nextH = measureExpandedHeight();
         if (Math.abs(nextH - expandedH) > 0.5) {
           expandedH = nextH;
-          if (!LAZY_HOST) springTo({ w: EXPANDED_W, h: expandedH, r: EXPANDED_R, s: 1, kw: 340, dw: 29, kh: 360, dh: 29 });
+          if (!LAZY_HOST) springTo({ w: currentExpandedW(), h: expandedH, r: EXPANDED_R, s: 1, kw: 340, dw: 29, kh: 360, dh: 29 });
         }
       }
       scheduleMetrics(true);
