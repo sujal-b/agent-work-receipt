@@ -22,7 +22,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 $AppName = "Agent Work Receipt"
-$Version = "0.1.0"
+$Version = "0.1.1"
 $Root = Split-Path -Parent $PSScriptRoot
 # Prompts only appear on a real console. Piped/redirected sessions (AI agents,
 # CI) fall back to safe unattended defaults instead of hanging on Read-Host.

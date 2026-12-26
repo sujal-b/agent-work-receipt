@@ -1,7 +1,7 @@
 {
   "name": "agent-work-receipt",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Windows top-screen notch and local work-receipt companion for OpenCode.",
   "author": "Agent Work Receipt contributors",
   "keywords": [

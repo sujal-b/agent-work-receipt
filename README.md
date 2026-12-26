@@ -302,7 +302,7 @@ tagged releases build via [release.yml](.github/workflows/release.yml).
 ## Known limitations
 
 - Windows-only; there is no macOS or Linux notch.
-- Pre-1.0 (`0.1.0`); the app binaries and installer are Authenticode-signed
+- Pre-1.0 (`0.1.1`); the app binaries and installer are Authenticode-signed
   only when release signing is configured, and unsigned otherwise.
 - `--standalone` / `--server` OpenCode sessions do not appear on the shared
   background service's SSE stream; the app does not claim otherwise.

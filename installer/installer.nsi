@@ -7,7 +7,7 @@ Unicode True
 
 !define APP_NAME "Agent Work Receipt"
 !define APP_PUBLISHER "Agent Work Receipt"
-!define APP_VERSION "0.1.0"
+!define APP_VERSION "0.1.1"
 !define APP_EXE "awr-notch.exe"
 !define APP_REG_KEY "Software\AgentWorkReceipt"
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\AgentWorkReceipt"
@@ -24,7 +24,7 @@ BrandingText "${APP_NAME} ${APP_VERSION}"
 ShowInstDetails show
 ShowUninstDetails show
 
-VIProductVersion "0.1.0.0"
+VIProductVersion "0.1.1.0"
 VIAddVersionKey /LANG=1033 "ProductName" "${APP_NAME}"
 VIAddVersionKey /LANG=1033 "CompanyName" "${APP_PUBLISHER}"
 VIAddVersionKey /LANG=1033 "FileDescription" "${APP_NAME} Setup"
