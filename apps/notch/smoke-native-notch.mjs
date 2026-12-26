@@ -134,6 +134,7 @@ function postClickCenter(hwnd) {
     [clk.U32]::GetWindowRect([IntPtr]${hwnd}, [ref]$r) | Out-Null
     $cx = [int](($r.Right - $r.Left) / 2); $cy = [int](($r.Bottom - $r.Top) / 2)
     $lp = [IntPtr](($cy -shl 16) -bor $cx)
+    [clk.U32]::PostMessage([IntPtr]${hwnd}, 0x0201, [IntPtr]1, $lp) | Out-Null
     [clk.U32]::PostMessage([IntPtr]${hwnd}, 0x0202, [IntPtr]::Zero, $lp) | Out-Null
     Write-Output "clicked $cx,$cy"`);
 }

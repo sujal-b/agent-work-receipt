@@ -123,16 +123,20 @@ try {
   console.log(`PEEK_PNG ${peekPng} rect=${rect}`);
   check("peek screenshot captured", existsSync(peekPng));
   const dims = (rect ?? "").split(",").map(Number);
+  const dpiScale = Number(shellOut.match(/NOTCH_DPI dpi=(\d+)/)?.[1] ?? 96) / 96;
   check(
     "peek still expanded after later polls",
-    dims.length === 4 && dims[2] > 400 && dims[3] > 80,
+    dims.length === 4 &&
+      dims[2] >= Math.round(440 * dpiScale) &&
+      dims[3] >= Math.round(68 * dpiScale) &&
+      dims[3] <= Math.round(90 * dpiScale),
     rect ?? "",
   );
-  const dpiScale = Number(shellOut.match(/NOTCH_DPI dpi=(\d+)/)?.[1] ?? 96) / 96;
-  const rx0 = Math.round(52 * dpiScale);
-  const rx1 = Math.round(150 * dpiScale);
-  const ry0 = Math.round(28 * dpiScale);
-  const ry1 = Math.round(72 * dpiScale);
+  // Exact padding-free HWND bounds (456x74 logical): lamp sits near (22,23) and headline starts at x=38.
+  const rx0 = Math.round(16 * dpiScale);
+  const rx1 = Math.round(140 * dpiScale);
+  const ry0 = Math.round(12 * dpiScale);
+  const ry1 = Math.round(38 * dpiScale);
   const amberCount = Number(
     ps(`
     Add-Type -AssemblyName System.Drawing

@@ -3,8 +3,8 @@
 mod native_notch;
 
 use native_notch::{
-    contains_pt, format_adapter_short, parse_iso_utc_ms, NativeCheckTone, NativeLamp,
-    NativeNotchData, NativePeekInfo, NativeRenderer, SpringVal,
+    contains_pt, format_adapter_short, parse_iso_utc_ms, update_shadow_layered, NativeCheckTone,
+    NativeLamp, NativeNotchData, NativePeekInfo, NativeRenderer, ShadowKey, SpringVal,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
@@ -30,8 +30,8 @@ use windows::{
                 DWMWA_COLOR_NONE, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
             },
             Gdi::{
-                CreateRoundRectRgn, DeleteObject, GetMonitorInfoW, MonitorFromWindow,
-                ScreenToClient, SetWindowRgn, HGDIOBJ, HRGN, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+                CreateRoundRectRgn, DeleteObject, GetMonitorInfoW, MonitorFromWindow, SetWindowRgn,
+                HGDIOBJ, HRGN, MONITORINFO, MONITOR_DEFAULTTONEAREST,
             },
         },
         Storage::FileSystem::{
@@ -47,6 +47,10 @@ use windows::{
                 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
             },
             Pipes::WaitNamedPipeW,
+            RemoteDesktop::{
+                WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
+                NOTIFY_FOR_THIS_SESSION,
+            },
             Threading::{
                 CreateEventW, CreateMutexW, OpenProcess, QueryFullProcessImageNameW, ResetEvent,
                 SetEvent, WaitForMultipleObjects, WaitForSingleObject, PROCESS_NAME_WIN32,
@@ -56,22 +60,39 @@ use windows::{
         },
         UI::{
             Controls::{MARGINS, WM_MOUSELEAVE},
-            HiDpi::{GetDpiForWindow, SetProcessDpiAwareness, PROCESS_PER_MONITOR_DPI_AWARE},
-            Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT},
+            HiDpi::{
+                GetDpiForWindow, SetProcessDpiAwareness, SetProcessDpiAwarenessContext,
+                DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE,
+                DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, PROCESS_PER_MONITOR_DPI_AWARE,
+            },
+            Input::KeyboardAndMouse::{
+                ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+            },
+            Shell::{
+                SHCreateMemStream, SHQueryUserNotificationState, QUNS_PRESENTATION_MODE,
+                QUNS_RUNNING_D3D_FULL_SCREEN,
+            },
             WindowsAndMessaging::{
                 AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
                 DestroyWindow, DispatchMessageW, FindWindowW, GetClientRect, GetCursorPos,
                 GetMessageW, GetWindowRect, GetWindowThreadProcessId, IsWindow, IsWindowVisible,
-                KillTimer, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW,
-                RegisterWindowMessageW, SendMessageTimeoutW, SetForegroundWindow,
-                SetLayeredWindowAttributes, SetTimer, SetWindowPos, ShowWindow, TrackPopupMenuEx,
-                TranslateMessage, HTCLIENT, HTTRANSPARENT, LWA_ALPHA, MF_CHECKED, MF_GRAYED,
-                MF_SEPARATOR, MF_STRING, MF_UNCHECKED, PM_REMOVE, SMTO_ABORTIFHUNG, SWP_NOACTIVATE,
-                SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-                WA_INACTIVE, WINDOW_EX_STYLE, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_DESTROY,
-                WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_QUIT,
-                WM_RBUTTONUP, WM_SIZE, WM_TIMER, WNDCLASSW, WS_CHILD, WS_EX_LAYERED,
-                WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+                KillTimer, LoadCursorW, PeekMessageW, PostMessageW, PostQuitMessage,
+                RegisterClassW, RegisterWindowMessageW, SendMessageTimeoutW, SetCursor,
+                SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowPos,
+                SetWindowTextW, ShowWindow, SystemParametersInfoW, TrackPopupMenuEx,
+                TranslateMessage, HTCLIENT, HTTRANSPARENT, IDC_HAND, LWA_ALPHA, MA_NOACTIVATE,
+                MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
+                PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PM_REMOVE, SMTO_ABORTIFHUNG,
+                SPI_GETCLIENTAREAANIMATION, SPI_SETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE,
+                SWP_NOREDRAW, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, TPM_RETURNCMD, TPM_RIGHTBUTTON, WA_INACTIVE,
+                WINDOW_EX_STYLE, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY,
+                WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP,
+                WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_NULL, WM_POWERBROADCAST, WM_QUIT,
+                WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER,
+                WM_WTSSESSION_CHANGE, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
+                WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+                WS_EX_TRANSPARENT, WS_POPUP, WTS_SESSION_UNLOCK,
             },
         },
     },
@@ -121,7 +142,7 @@ macro_rules! logerr {
     };
 }
 
-const NOTCH_BUILD_VERSION: i64 = 2;
+const NOTCH_BUILD_VERSION: i64 = 3;
 
 static NOTCH_ACTIVATE_MSG: OnceLock<u32> = OnceLock::new();
 
@@ -420,9 +441,6 @@ fn acquire_notch_guard(pipe_name: &str) -> NotchGuard {
         return NotchGuard::Blocked;
     }
     logf!("SINGLE_INSTANCE_TAKEOVER name={name}");
-    if let Some(hwnd) = find_existing_notch_window() {
-        let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
-    }
     let budget_ms: u64 = if test_mode() {
         std::env::var("AWR_SHELL_TAKEOVER_MS")
             .ok()
@@ -431,6 +449,39 @@ fn acquire_notch_guard(pipe_name: &str) -> NotchGuard {
     } else {
         12_000
     };
+    let Some(hwnd) = find_existing_notch_window() else {
+        // Avoid looping 12s with no matching window to close; allow a short
+        // grace period in case a sibling instance is mid-startup.
+        let grace_deadline = Instant::now() + Duration::from_millis(budget_ms.min(500));
+        loop {
+            let r = unsafe { WaitForSingleObject(handle, 100) };
+            if r == WAIT_OBJECT_0 || r == WAIT_ABANDONED {
+                logf!("SINGLE_INSTANCE_TAKEOVER_ACQUIRED name={name}");
+                return NotchGuard::Owned;
+            }
+            if let Some(h) = find_existing_notch_window() {
+                let _ = unsafe { PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+                break;
+            }
+            if Instant::now() >= grace_deadline {
+                logf!("SINGLE_INSTANCE_TAKEOVER_FAILED name={name} reason=no_matching_window");
+                return NotchGuard::Blocked;
+            }
+        }
+        let deadline = Instant::now() + Duration::from_millis(budget_ms);
+        loop {
+            let r = unsafe { WaitForSingleObject(handle, 200) };
+            if r == WAIT_OBJECT_0 || r == WAIT_ABANDONED {
+                logf!("SINGLE_INSTANCE_TAKEOVER_ACQUIRED name={name}");
+                return NotchGuard::Owned;
+            }
+            if Instant::now() >= deadline {
+                logf!("SINGLE_INSTANCE_TAKEOVER_FAILED name={name}");
+                return NotchGuard::Blocked;
+            }
+        }
+    };
+    let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
     let deadline = Instant::now() + Duration::from_millis(budget_ms);
     loop {
         let r = unsafe { WaitForSingleObject(handle, 200) };
@@ -518,6 +569,48 @@ fn log_line(stream: StdStream, text: &str) {
         }
     }
     log_write_handle(stream, line.as_bytes());
+}
+
+fn log_panic_line(text: &str) {
+    let mut line = String::with_capacity(text.len() + 2);
+    line.push_str(text);
+    line.push_str("\r\n");
+    if let Some(mutex) = LOG_FILE.get().and_then(|o| o.as_ref()) {
+        if let Ok(mut f) = mutex.try_lock() {
+            let _ = f.write_all(line.as_bytes());
+            let _ = f.flush();
+        }
+    }
+    log_write_handle(StdStream::Err, line.as_bytes());
+}
+
+fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        log_panic_line(&format!("PANIC {info}"));
+    }));
+}
+
+fn set_dpi_awareness_v2() {
+    unsafe {
+        if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).is_err()
+            && SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE).is_err()
+        {
+            let _ = SetProcessDpiAwareness(PROCESS_PER_MONITOR_DPI_AWARE);
+        }
+    }
+}
+
+fn query_reduced_motion() -> bool {
+    let mut anim_enabled: i32 = 1;
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some(&mut anim_enabled as *mut i32 as *mut c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    ok.is_ok() && anim_enabled == 0
 }
 
 const DWMSBT_TRANSIENTWINDOW: i32 = 3;
@@ -736,7 +829,7 @@ const NOTCH_COLLAPSED_W_MAX: f64 = 560.0;
 const NOTCH_H_COLLAPSED: f64 = 38.0;
 const NOTCH_H_COLLAPSED_MIN: f64 = 32.0;
 const NOTCH_H_COLLAPSED_MAX: f64 = 48.0;
-const NOTCH_R_CARD: f64 = 24.0;
+const NOTCH_R_CARD: f64 = 20.0;
 const NOTCH_SETTLE_TIMER_ID: usize = 2;
 const NOTCH_SETTLE_FALLBACK_MS: u32 = 550;
 
@@ -755,7 +848,10 @@ const NATIVE_SPRING_TIMER_ID: usize = 10;
 const NATIVE_IDLE_DESTROY_TIMER_ID: usize = 11;
 const NATIVE_AUTOEXPAND_TIMER_ID: usize = 12;
 const NATIVE_FIRST_RUN_TIMER_ID: usize = 13;
+const NATIVE_FULLSCREEN_TIMER_ID: usize = 14;
 const NATIVE_FIRST_RUN_DELAY_MS: u32 = 500;
+const NATIVE_FULLSCREEN_CHECK_MS: u32 = 1500;
+const NATIVE_DEFAULT_IDLE_DESTROY_MS: u32 = 60_000;
 const NATIVE_PEEK_W: f64 = 456.0;
 const NATIVE_PEEK_H: f64 = 74.0;
 const NATIVE_PEEK_TTL_MS: u64 = 4800;
@@ -898,6 +994,12 @@ fn find_bundled_plugin_and_helper() -> (Option<std::path::PathBuf>, Option<std::
     (plugin, helper)
 }
 
+type PluginStateSnapshot = (&'static str, bool, bool, bool);
+const PLUGIN_CACHE_TTL: Duration = Duration::from_secs(10);
+static PLUGIN_STATE_CACHE: OnceLock<Mutex<Option<(Instant, PluginStateSnapshot)>>> =
+    OnceLock::new();
+static PLUGIN_REFRESH_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
 fn detect_opencode_plugin_state() -> (&'static str, bool, bool) {
     let profile = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
     let Some(home) = profile else {
@@ -925,18 +1027,61 @@ fn detect_opencode_plugin_state() -> (&'static str, bool, bool) {
     }
     let (bundled_opt, _) = find_bundled_plugin_and_helper();
     if let Some(bundled) = bundled_opt {
-        let same = match (std::fs::read(&dest), std::fs::read(&bundled)) {
-            (Ok(a), Ok(b)) => a == b,
-            _ => true,
-        };
-        if same {
-            ("connected", oc_found, spool_found)
-        } else {
-            ("outdated", oc_found, spool_found)
+        match (std::fs::read(&dest), std::fs::read(&bundled)) {
+            (Ok(a), Ok(b)) if a == b => ("connected", oc_found, spool_found),
+            (Ok(_), Ok(_)) => ("outdated", oc_found, spool_found),
+            _ => ("unknown", oc_found, spool_found),
         }
     } else {
-        ("connected", oc_found, spool_found)
+        ("unknown", oc_found, spool_found)
     }
+}
+
+fn probe_plugin_state_full() -> PluginStateSnapshot {
+    let (state, oc_found, spool_found) = detect_opencode_plugin_state();
+    let (_, helper_opt) = find_bundled_plugin_and_helper();
+    (state, oc_found, spool_found, helper_opt.is_some())
+}
+
+fn update_plugin_state_cache() -> PluginStateSnapshot {
+    let snap = probe_plugin_state_full();
+    let lock = PLUGIN_STATE_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(mut g) = lock.lock() {
+        *g = Some((Instant::now(), snap));
+    }
+    snap
+}
+
+fn refresh_plugin_state_async() {
+    if PLUGIN_REFRESH_IN_FLIGHT
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+        )
+        .is_err()
+    {
+        return;
+    }
+    std::thread::spawn(|| {
+        let _ = update_plugin_state_cache();
+        PLUGIN_REFRESH_IN_FLIGHT.store(false, std::sync::atomic::Ordering::SeqCst);
+    });
+}
+
+fn cached_plugin_state() -> PluginStateSnapshot {
+    let lock = PLUGIN_STATE_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(g) = lock.lock() {
+        if let Some((at, snap)) = *g {
+            if at.elapsed() > PLUGIN_CACHE_TTL {
+                refresh_plugin_state_async();
+            }
+            return snap;
+        }
+    }
+    refresh_plugin_state_async();
+    ("unknown", false, false, false)
 }
 
 fn startup_enabled(pipe_name: &str) -> bool {
@@ -1067,10 +1212,15 @@ fn spawn_shell_action(hwnd: HWND, pipe_name: String, action: &'static str) {
             "install_plugin" => {
                 let (_, err) = run_plugin_helper(&pipe_name, "install");
                 set_shell_last_error(err);
+                let _ = update_plugin_state_cache();
             }
             "remove_plugin" => {
                 let (_, err) = run_plugin_helper(&pipe_name, "remove");
                 set_shell_last_error(err);
+                let _ = update_plugin_state_cache();
+            }
+            "refresh_plugin" => {
+                let _ = update_plugin_state_cache();
             }
             _ => {}
         }
@@ -1087,8 +1237,7 @@ fn spawn_shell_action(hwnd: HWND, pipe_name: String, action: &'static str) {
 
 fn build_shell_state_json(pipe_name: &str, prefs: NotchPrefs) -> String {
     let can_manage = can_manage_system_integrations(pipe_name);
-    let (plugin_state, opencode_found, spool_found) = detect_opencode_plugin_state();
-    let (_, helper_opt) = find_bundled_plugin_and_helper();
+    let (plugin_state, opencode_found, spool_found, has_plugin_helper) = cached_plugin_state();
     let startup = STARTUP_ENABLED_CACHE.load(std::sync::atomic::Ordering::SeqCst);
     let last_err = get_shell_last_error();
     serde_json::json!({
@@ -1098,7 +1247,7 @@ fn build_shell_state_json(pipe_name: &str, prefs: NotchPrefs) -> String {
         "tucked_manual": prefs.tucked_manual,
         "startup_enabled": startup,
         "can_manage": can_manage,
-        "has_plugin_helper": helper_opt.is_some(),
+        "has_plugin_helper": has_plugin_helper,
         "plugin_state": plugin_state,
         "opencode_found": opencode_found,
         "spool_found": spool_found,
@@ -1160,8 +1309,7 @@ fn show_native_context_menu(hwnd: HWND) {
     };
     let can_manage = can_manage_system_integrations(&pipe_name);
     let startup_on = STARTUP_ENABLED_CACHE.load(std::sync::atomic::Ordering::SeqCst);
-    let (plugin_state, _, _) = detect_opencode_plugin_state();
-    let (_, helper_opt) = find_bundled_plugin_and_helper();
+    let (plugin_state, _, _, has_plugin_helper) = cached_plugin_state();
 
     let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
         return;
@@ -1214,7 +1362,7 @@ fn show_native_context_menu(hwnd: HWND) {
     match plugin_state {
         "connected" => {
             append_item(1006, "OpenCode plugin: Connected", true, true);
-            if can_manage && helper_opt.is_some() {
+            if can_manage && has_plugin_helper {
                 append_item(1007, "Remove OpenCode plugin", false, false);
             }
         }
@@ -1222,13 +1370,13 @@ fn show_native_context_menu(hwnd: HWND) {
             1006,
             "Update OpenCode plugin",
             false,
-            !can_manage || helper_opt.is_none(),
+            !can_manage || !has_plugin_helper,
         ),
         _ => append_item(
             1006,
             "Install OpenCode plugin",
             false,
-            !can_manage || helper_opt.is_none(),
+            !can_manage || !has_plugin_helper,
         ),
     }
     append_sep();
@@ -1251,6 +1399,8 @@ fn show_native_context_menu(hwnd: HWND) {
     };
     unsafe {
         let _ = DestroyMenu(menu);
+        // KB135788: force a benign task-switch message so popup menu dismissal cleans up cleanly.
+        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
     }
 
     match cmd.0 {
@@ -1262,6 +1412,7 @@ fn show_native_context_menu(hwnd: HWND) {
             }
         }
         1002 => {
+            let mut timer_op = None;
             NATIVE_HOST.with(|cell| {
                 if let Some(st) = cell.borrow_mut().as_mut() {
                     st.prefs.mute_peeks = !st.prefs.mute_peeks;
@@ -1270,38 +1421,49 @@ fn show_native_context_menu(hwnd: HWND) {
                         st.first_run_peek = false;
                         st.peek_deadline = None;
                         native_apply_collapsed_targets(st);
-                        native_set_spring_timer(st, 8);
-                        native_render_st(st);
+                        timer_op = native_plan_timer(st, 8);
                     }
                     save_notch_prefs(&st.pipe_name, st.prefs);
                 }
             });
+            if let Some((h, ms)) = timer_op {
+                native_apply_timer(h, ms);
+                native_render();
+            }
             push_shell_state_to_webview();
         }
         1003 => {
-            NATIVE_HOST.with(|cell| {
+            let timer_op = NATIVE_HOST.with(|cell| {
                 if let Some(st) = cell.borrow_mut().as_mut() {
                     st.prefs.tuck_when_idle = !st.prefs.tuck_when_idle;
                     save_notch_prefs(&st.pipe_name, st.prefs);
                     native_apply_collapsed_targets(st);
                     st.last_tick = Instant::now();
-                    native_set_spring_timer(st, 8);
-                    native_render_st(st);
+                    return native_plan_timer(st, 8);
                 }
+                None
             });
+            if let Some((h, ms)) = timer_op {
+                native_apply_timer(h, ms);
+            }
+            native_render();
             push_shell_state_to_webview();
         }
         1004 => {
-            NATIVE_HOST.with(|cell| {
+            let timer_op = NATIVE_HOST.with(|cell| {
                 if let Some(st) = cell.borrow_mut().as_mut() {
                     st.prefs.tucked_manual = !st.prefs.tucked_manual;
                     save_notch_prefs(&st.pipe_name, st.prefs);
                     native_apply_collapsed_targets(st);
                     st.last_tick = Instant::now();
-                    native_set_spring_timer(st, 8);
-                    native_render_st(st);
+                    return native_plan_timer(st, 8);
                 }
+                None
             });
+            if let Some((h, ms)) = timer_op {
+                native_apply_timer(h, ms);
+            }
+            native_render();
             push_shell_state_to_webview();
         }
         1005 => {
@@ -1323,6 +1485,7 @@ fn show_native_context_menu(hwnd: HWND) {
 struct NativeHostState {
     renderer: NativeRenderer,
     hwnd: HWND,
+    shadow_hwnd: Option<HWND>,
     child_hwnd: Option<HWND>,
     child_w: i32,
     child_h: i32,
@@ -1338,6 +1501,10 @@ struct NativeHostState {
     first_run_peek: bool,
     hovered: bool,
     mouse_tracked: bool,
+    lbutton_down: bool,
+    rbutton_down: bool,
+    fullscreen_hidden: bool,
+    need_topmost: bool,
     peek_deadline: Option<Instant>,
     peek_paused_rem_ms: u64,
     spring_w: SpringVal,
@@ -1351,18 +1518,49 @@ struct NativeHostState {
     idle_destroy_ms: u32,
     data: NativeNotchData,
     card_bounds_px: RECT,
+    last_rect: Option<(i32, i32, i32, i32)>,
+    last_rgn: Option<(i32, i32, i32)>,
+    last_shadow_key: Option<ShadowKey>,
+    last_shadow_pos: Option<(i32, i32)>,
+    last_window_title: String,
     autoexpand_pending: bool,
     autoexpand_done: bool,
     timer_ms: u32,
+}
+
+fn format_accessible_title(data: &NativeNotchData) -> String {
+    let mut parts: Vec<String> = Vec::with_capacity(4);
+    if !data.status_word.is_empty() {
+        parts.push(data.status_word.clone());
+    }
+    if data.quiet_archive_only {
+        parts.push(format!("{} archived", data.archived_count));
+    } else if !data.action_target.is_empty() {
+        parts.push(data.action_target.clone());
+    }
+    if !data.check_text.is_empty() {
+        parts.push(data.check_text.clone());
+    }
+    if !data.elapsed_text.is_empty() {
+        parts.push(data.elapsed_text.clone());
+    }
+    if parts.is_empty() {
+        "Agent Work Receipt".to_string()
+    } else {
+        format!("Agent Work Receipt — {}", parts.join(" · "))
+    }
 }
 
 thread_local! {
     static NATIVE_HOST: RefCell<Option<NativeHostState>> = const { RefCell::new(None) };
 }
 
+type RegionKey = (i32, i32, i32, i32, i32);
+
 thread_local! {
     static NOTCH_COLLAPSED_W: Cell<f64> = const { Cell::new(NOTCH_COLLAPSED_W_DEFAULT) };
     static NOTCH_COLLAPSED_H: Cell<f64> = const { Cell::new(NOTCH_H_COLLAPSED) };
+    static WEBVIEW_LAST_RGN: Cell<Option<RegionKey>> = const { Cell::new(None) };
 }
 
 const NOTCH_HTML: &str = include_str!("../notch.html");
@@ -1380,29 +1578,56 @@ fn notch_radius_px(expanded: bool, h_phys: i32) -> i32 {
     }
 }
 
-fn apply_notch_region(hwnd: HWND, w: i32, h: i32, expanded: bool, log_it: bool) {
-    if NOTCH_TRANSPARENT_CANVAS.load(std::sync::atomic::Ordering::SeqCst) {
-        return;
+fn apply_exact_round_rgn(hwnd: HWND, x: i32, y: i32, w: i32, h: i32, r: i32, redraw: bool) -> bool {
+    if w <= 0 || h <= 0 {
+        return false;
     }
+    let rr = r.max(1);
+    let rgn: HRGN = unsafe { CreateRoundRectRgn(x, y, x + w + 1, y + h + 1, rr * 2, rr * 2) };
+    if rgn.is_invalid() {
+        return false;
+    }
+    let ok = unsafe { SetWindowRgn(hwnd, Some(rgn), redraw) };
+    if ok == 0 {
+        let _ = unsafe { DeleteObject(HGDIOBJ(rgn.0)) };
+        return false;
+    }
+    true
+}
+
+fn apply_notch_region(hwnd: HWND, w: i32, h: i32, expanded: bool, log_it: bool) {
     if w <= 0 || h <= 0 {
         return;
     }
-    let r = notch_radius_px(expanded, h).max(1);
-    let rgn: HRGN = unsafe { CreateRoundRectRgn(0, 0, w + 1, h + 1, r * 2, r * 2) };
-    if rgn.is_invalid() {
-        if log_it {
-            logf!("NOTCH_REGION_FAILED w={w} h={h} r={r}");
-        }
+    let transparent = NOTCH_TRANSPARENT_CANVAS.load(std::sync::atomic::Ordering::SeqCst);
+    let (cx, cy, cw, ch) = if transparent {
+        let peeking = !expanded && NOTCH_PEEKING.with(|p| p.get());
+        let pad_b = if expanded {
+            NOTCH_PAD_BOTTOM_EXPANDED
+        } else if peeking {
+            NOTCH_PAD_BOTTOM_PEEK
+        } else {
+            NOTCH_PAD_BOTTOM_COLLAPSED
+        };
+        let px = notch_phys_f(NOTCH_PAD_X);
+        let pt = notch_phys_f(NOTCH_PAD_TOP);
+        let pb = notch_phys_f(pad_b);
+        (px, pt, (w - px * 2).max(1), (h - pt - pb).max(1))
+    } else {
+        (0, 0, w, h)
+    };
+    let r = notch_radius_px(expanded, ch).max(1);
+    let key = (cx, cy, cw, ch, r);
+    if WEBVIEW_LAST_RGN.with(|c| c.get()) == Some(key) {
         return;
     }
-    let ok = unsafe { SetWindowRgn(hwnd, Some(rgn), true) };
-    if ok == 0 {
-        let _ = unsafe { DeleteObject(HGDIOBJ(rgn.0)) };
+    if apply_exact_round_rgn(hwnd, cx, cy, cw, ch, r, false) {
+        WEBVIEW_LAST_RGN.with(|c| c.set(Some(key)));
         if log_it {
-            logf!("NOTCH_REGION_FAILED w={w} h={h} r={r}");
+            logf!("NOTCH_REGION x={cx} y={cy} w={cw} h={ch} r={r} expanded={expanded}");
         }
     } else if log_it {
-        logf!("NOTCH_REGION w={w} h={h} r={r} expanded={expanded}");
+        logf!("NOTCH_REGION_FAILED x={cx} y={cy} w={cw} h={ch} r={r}");
     }
 }
 
@@ -1625,12 +1850,12 @@ fn handle_metrics(
     immediate: bool,
 ) {
     if NATIVE_HOST_ACTIVE.load(std::sync::atomic::Ordering::SeqCst) {
-        let cw = width.clamp(NOTCH_W_MIN, NOTCH_W_MAX);
-        let ch = height.clamp(NOTCH_H_MIN, NOTCH_H_MAX);
-        set_notch_metrics(cw, ch);
         let mut need_snap = false;
         NATIVE_HOST.with(|cell| {
             if let Some(st) = cell.borrow_mut().as_mut() {
+                let dpi = NOTCH_DPI.load(std::sync::atomic::Ordering::SeqCst).max(96);
+                let (cw, ch) = clamp_viewport_dims(width, height, st.work, dpi);
+                set_notch_metrics(cw, ch);
                 if (st.expanded_w - cw).abs() > 0.5 || (st.expanded_h - ch).abs() > 0.5 {
                     st.expanded_w = cw;
                     st.expanded_h = ch;
@@ -2604,27 +2829,35 @@ fn handle_bridge_message(text: &str, pipe_name: &str, webview: &ICoreWebView2) {
                     push_shell_state_to_webview();
                 }
                 "toggle_tuck_idle" => {
-                    NATIVE_HOST.with(|cell| {
+                    let timer_op = NATIVE_HOST.with(|cell| {
                         if let Some(st) = cell.borrow_mut().as_mut() {
                             st.prefs.tuck_when_idle = !st.prefs.tuck_when_idle;
                             save_notch_prefs(&st.pipe_name, st.prefs);
                             native_apply_collapsed_targets(st);
-                            native_set_spring_timer(st, 8);
-                            native_render_st(st);
+                            return native_plan_timer(st, 8);
                         }
+                        None
                     });
+                    if let Some((h, ms)) = timer_op {
+                        native_apply_timer(h, ms);
+                    }
+                    native_render();
                     push_shell_state_to_webview();
                 }
                 "toggle_tuck_manual" => {
-                    NATIVE_HOST.with(|cell| {
+                    let timer_op = NATIVE_HOST.with(|cell| {
                         if let Some(st) = cell.borrow_mut().as_mut() {
                             st.prefs.tucked_manual = !st.prefs.tucked_manual;
                             save_notch_prefs(&st.pipe_name, st.prefs);
                             native_apply_collapsed_targets(st);
-                            native_set_spring_timer(st, 8);
-                            native_render_st(st);
+                            return native_plan_timer(st, 8);
                         }
+                        None
                     });
+                    if let Some((h, ms)) = timer_op {
+                        native_apply_timer(h, ms);
+                    }
+                    native_render();
                     push_shell_state_to_webview();
                 }
                 "toggle_startup" | "install_plugin" | "remove_plugin" => {
@@ -2870,6 +3103,7 @@ fn configure_webview_settings(webview: &ICoreWebView2) -> BoxResult<()> {
 fn install_webview_guards(
     webview: &ICoreWebView2,
     environment: &ICoreWebView2Environment,
+    in_memory_html: Option<&'static [u8]>,
 ) -> BoxResult<()> {
     let nav_handler = NavigationStartingEventHandler::create(Box::new(|_sender, args| {
         if let Some(args) = args {
@@ -2959,6 +3193,41 @@ fn install_webview_guards(
                         }
                     })
                     .unwrap_or_default();
+                let uri_path = uri.split(['?', '#']).next().unwrap_or("");
+                if let Some(html_bytes) = in_memory_html {
+                    if uri_path == "https://awr-notch.local/"
+                        || uri_path == "https://awr-notch.local"
+                        || uri_path == "https://awr-notch.local/notch.html"
+                    {
+                        if let Some(stream) = SHCreateMemStream(Some(html_bytes)) {
+                            let reason = CoTaskMemPWSTR::from("OK");
+                            let headers = CoTaskMemPWSTR::from(
+                                "Content-Type: text/html; charset=utf-8\r\nCache-Control: no-store",
+                            );
+                            if let Ok(resp) = env_clone.CreateWebResourceResponse(
+                                Some(&stream),
+                                200,
+                                *reason.as_ref().as_pcwstr(),
+                                *headers.as_ref().as_pcwstr(),
+                            ) {
+                                let _ = args.SetResponse(&resp);
+                            }
+                            return Ok(());
+                        }
+                    } else if uri.starts_with(NOTCH_ORIGIN) {
+                        let reason = CoTaskMemPWSTR::from("Not Found");
+                        let headers = CoTaskMemPWSTR::from("Content-Type: text/plain");
+                        if let Ok(resp) = env_clone.CreateWebResourceResponse(
+                            None::<&windows::Win32::System::Com::IStream>,
+                            404,
+                            *reason.as_ref().as_pcwstr(),
+                            *headers.as_ref().as_pcwstr(),
+                        ) {
+                            let _ = args.SetResponse(&resp);
+                        }
+                        return Ok(());
+                    }
+                }
                 let allowed = is_notch_uri(&uri)
                     || uri.starts_with("data:")
                     || (devtools && uri.starts_with("devtools://"));
@@ -3031,9 +3300,18 @@ fn nav_completion_result(
 
 fn wait_nav_bounded(
     rx: std::sync::mpsc::Receiver<std::result::Result<(), String>>,
+    guard_hwnd: Option<HWND>,
 ) -> BoxResult<()> {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
+        if NATIVE_STOP.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("navigation aborted on shutdown".into());
+        }
+        if let Some(h) = guard_hwnd {
+            if !unsafe { IsWindow(Some(h)) }.as_bool() {
+                return Err("navigation aborted: host window destroyed".into());
+            }
+        }
         match rx.try_recv() {
             Ok(Ok(())) => return Ok(()),
             Ok(Err(e)) => return Err(format!("navigation failed: {e}").into()),
@@ -3074,11 +3352,34 @@ fn native_wake_poller() {
     }
 }
 
-fn native_collapsed_max_w(work: RECT, solid: bool) -> f64 {
-    let dpi = NOTCH_DPI.load(std::sync::atomic::Ordering::SeqCst).max(96) as f64;
-    let work_log = ((work.right - work.left).max(0) as f64) * 96.0 / dpi;
-    let pad_x = if solid { 0.0 } else { NOTCH_PAD_X };
-    (work_log - pad_x * 2.0).clamp(144.0, NOTCH_COLLAPSED_W_MAX)
+fn native_work_limits_log(work: RECT, dpi: u32) -> (f64, f64) {
+    let scale = (dpi.max(96) as f64) / 96.0;
+    let work_w_log = ((work.right - work.left).max(0) as f64) / scale;
+    let work_h_log = ((work.bottom - work.top).max(0) as f64) / scale;
+    let max_w = (work_w_log - 16.0).max(144.0);
+    let max_h = (work_h_log - 16.0).max(NATIVE_PEEK_H);
+    (max_w, max_h)
+}
+
+fn clamp_viewport_dims(w: f64, h: f64, work: RECT, dpi: u32) -> (f64, f64) {
+    let (max_w, max_h) = native_work_limits_log(work, dpi);
+    let ew_max = NOTCH_W_MAX.min(max_w);
+    let ew_min = NOTCH_W_MIN.min(ew_max);
+    let eh_max = NOTCH_H_MAX.min(max_h);
+    let eh_min = NOTCH_H_MIN.min(eh_max);
+    (w.clamp(ew_min, ew_max), h.clamp(eh_min, eh_max))
+}
+
+fn native_collapsed_max_w(work: RECT) -> f64 {
+    let dpi = NOTCH_DPI.load(std::sync::atomic::Ordering::SeqCst).max(96);
+    let (max_w, _) = native_work_limits_log(work, dpi);
+    max_w.clamp(144.0, NOTCH_COLLAPSED_W_MAX)
+}
+
+fn native_peek_size_clamped(work: RECT) -> (f64, f64) {
+    let dpi = NOTCH_DPI.load(std::sync::atomic::Ordering::SeqCst).max(96);
+    let (max_w, max_h) = native_work_limits_log(work, dpi);
+    (NATIVE_PEEK_W.min(max_w), NATIVE_PEEK_H.min(max_h))
 }
 
 fn clean_inline(s: &str) -> String {
@@ -3106,53 +3407,27 @@ fn clean_inline(s: &str) -> String {
     out
 }
 
-fn native_snap_size_px(st: &NativeHostState, w_log: f64, h_log: f64) -> (i32, i32, i32, i32, i32) {
-    let pad_x = if st.solid { 0.0 } else { NOTCH_PAD_X };
-    let pad_top = if st.solid { 0.0 } else { NOTCH_PAD_TOP };
-    let pad_bottom = if st.solid {
-        0.0
-    } else if st.expanded {
-        NOTCH_PAD_BOTTOM_EXPANDED
-    } else if st.peeking {
-        NOTCH_PAD_BOTTOM_PEEK
-    } else {
-        NOTCH_PAD_BOTTOM_COLLAPSED
-    };
-    let win_w = notch_phys_f(w_log + pad_x * 2.0).max(16);
-    let win_h = notch_phys_f(h_log + pad_top + pad_bottom).max(16);
-    let x = centered_x(st.work, win_w);
-    (x, st.work.top, win_w, win_h, notch_phys_f(pad_x))
+fn native_snap_size_px(work: RECT, w_log: f64, h_log: f64) -> (i32, i32, i32, i32) {
+    let win_w = notch_phys_f(w_log).max(16);
+    let win_h = notch_phys_f(h_log).max(8);
+    let x = centered_x(work, win_w).clamp(work.left, (work.right - win_w).max(work.left));
+    (x, work.top, win_w, win_h)
 }
 
-fn native_position_webview_child(st: &mut NativeHostState, w_log: f64, h_log: f64) {
-    let Some(child) = st.child_hwnd else { return };
+fn native_position_webview_child_raw(child: HWND, cw: i32, ch: i32) {
     if !unsafe { IsWindow(Some(child)) }.as_bool() {
         return;
     }
-    let pad_x = notch_phys_f(if st.solid { 0.0 } else { NOTCH_PAD_X });
-    let pad_top = notch_phys_f(if st.solid { 0.0 } else { NOTCH_PAD_TOP });
-    let cw = notch_phys_f(w_log).max(1);
-    let ch = notch_phys_f(h_log).max(1);
-    if cw == st.child_w && ch == st.child_h {
-        return;
-    }
-    st.child_w = cw;
-    st.child_h = ch;
     unsafe {
         let _ = SetWindowPos(
             child,
             None,
-            pad_x,
-            pad_top,
+            0,
+            0,
             cw,
             ch,
-            SWP_NOACTIVATE | SWP_NOZORDER,
+            SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOREDRAW,
         );
-        let rad = notch_radius_px(true, ch) * 2;
-        let rgn = CreateRoundRectRgn(0, 0, cw + 1, ch + 1, rad, rad);
-        if !rgn.0.is_null() && SetWindowRgn(child, Some(rgn), true) == 0 {
-            let _ = DeleteObject(HGDIOBJ(rgn.0));
-        }
     }
     CONTROLLER.with(|c| {
         if let Some(ctrl) = c.borrow().as_ref() {
@@ -3168,173 +3443,399 @@ fn native_position_webview_child(st: &mut NativeHostState, w_log: f64, h_log: f6
     });
 }
 
-fn native_render_st(st: &mut NativeHostState) {
-    let cur_w = st.spring_w.pos.max(60.0);
-    let cur_h = st.spring_h.pos.max(8.0);
-    let cur_r = st.spring_r.pos.max(4.0);
-    let pad_x_log = if st.solid { 0.0 } else { NOTCH_PAD_X };
-    let pad_top_log = if st.solid { 0.0 } else { NOTCH_PAD_TOP };
-    let (x, y, win_w, win_h, _) = native_snap_size_px(st, cur_w, cur_h);
-    let cur = current_rect(st.hwnd);
-    if cur.left != x
-        || cur.top != y
-        || (cur.right - cur.left) != win_w
-        || (cur.bottom - cur.top) != win_h
-    {
-        let topmost = HWND(-1_isize as *mut c_void);
-        let _ = unsafe { SetWindowPos(st.hwnd, Some(topmost), x, y, win_w, win_h, SWP_NOACTIVATE) };
+fn native_plan_timer(st: &mut NativeHostState, ms: u32) -> Option<(HWND, u32)> {
+    if st.timer_ms == ms {
+        return None;
     }
-    if st.expanded {
-        native_position_webview_child(st, cur_w, cur_h);
+    st.timer_ms = ms;
+    Some((st.hwnd, ms))
+}
+
+fn native_apply_timer(hwnd: HWND, ms: u32) {
+    if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+        return;
     }
-    let px_l = notch_phys_f(pad_x_log - 3.0).max(0);
-    let px_t = notch_phys_f(pad_top_log - 2.0).max(0);
-    let px_r = notch_phys_f(pad_x_log + cur_w + 3.0);
-    let px_b = notch_phys_f(pad_top_log + cur_h + 4.0);
-    st.card_bounds_px = RECT {
-        left: px_l,
-        top: px_t,
-        right: px_r,
-        bottom: px_b,
-    };
-    let peek_ttl_ms = st
-        .data
-        .peek
-        .as_ref()
-        .map(|p| p.ttl_ms)
-        .unwrap_or(NATIVE_PEEK_TTL_MS);
-    let peek_prog = if st.peeking {
-        if let Some(dl) = st.peek_deadline {
-            let now = Instant::now();
-            if dl > now {
-                (dl - now).as_secs_f32() / ((peek_ttl_ms as f32) / 1000.0)
+    unsafe {
+        if ms == 0 {
+            let _ = KillTimer(Some(hwnd), NATIVE_SPRING_TIMER_ID);
+        } else {
+            let _ = SetTimer(Some(hwnd), NATIVE_SPRING_TIMER_ID, ms, None);
+        }
+    }
+}
+
+fn native_render() {
+    struct RenderPlan {
+        hwnd: HWND,
+        shadow_hwnd: Option<HWND>,
+        x: i32,
+        y: i32,
+        win_w: i32,
+        win_h: i32,
+        rad_px: i32,
+        cur_w: f64,
+        cur_h: f64,
+        cur_r: f64,
+        dpi: u32,
+        solid: bool,
+        expanded: bool,
+        hovered: bool,
+        peeking: bool,
+        settled: bool,
+        reduced: bool,
+        fullscreen_hidden: bool,
+        move_hwnd: bool,
+        shrinking: bool,
+        need_topmost: bool,
+        need_rgn: bool,
+        shadow_redraw: bool,
+        shadow_move: bool,
+        child_update: Option<(HWND, i32, i32)>,
+        check_child_vis: Option<HWND>,
+        new_window_title: Option<String>,
+        peek_prog: f32,
+        t0: Instant,
+    }
+
+    let plan = NATIVE_HOST.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let st = borrow.as_mut()?;
+        let cur_w = st.spring_w.pos.max(60.0);
+        let cur_h = st.spring_h.pos.max(NOTCH_H_TUCKED);
+        let cur_r = st.spring_r.pos.max(4.0).min(cur_h * 0.5);
+        let dpi = NOTCH_DPI.load(std::sync::atomic::Ordering::SeqCst).max(96);
+        let (x, y, win_w, win_h) = native_snap_size_px(st.work, cur_w, cur_h);
+        let rect_key = (x, y, win_w, win_h);
+        let rad_px = notch_phys_f(cur_r).max(1).min(win_h / 2);
+        let rgn_key = (win_w, win_h, rad_px);
+        let prev_rect = st.last_rect;
+        let shrinking = prev_rect
+            .map(|(_, _, pw, ph)| win_w < pw || win_h < ph)
+            .unwrap_or(false);
+        let move_hwnd = prev_rect != Some(rect_key) || st.need_topmost;
+        let need_topmost = st.need_topmost;
+        let need_rgn = st.last_rgn != Some(rgn_key);
+        st.last_rect = Some(rect_key);
+        st.last_rgn = Some(rgn_key);
+        st.need_topmost = false;
+
+        // Exact padding-free hit bounds (no overshoot even when tucked to 108x9).
+        st.card_bounds_px = RECT {
+            left: 0,
+            top: 0,
+            right: win_w,
+            bottom: win_h,
+        };
+
+        let skey = ShadowKey {
+            card_w_px: win_w,
+            card_h_px: win_h,
+            card_r_half_px: (notch_phys_f(cur_r * 2.0)).max(2),
+            hovered: st.hovered,
+            expanded: st.expanded,
+            dpi,
+        };
+        let shadow_redraw = st.shadow_hwnd.is_some() && st.last_shadow_key != Some(skey);
+        let shadow_move =
+            st.shadow_hwnd.is_some() && (st.last_shadow_pos != Some((x, y)) || need_topmost);
+        if st.shadow_hwnd.is_some() {
+            st.last_shadow_key = Some(skey);
+            st.last_shadow_pos = Some((x, y));
+        }
+
+        // Size WebView2 child once to final expanded dimensions; parent SetWindowRgn clips during reveal.
+        let child_update = if st.expanded {
+            if let Some(child) = st.child_hwnd {
+                let cw = notch_phys_f(st.expanded_w).max(1);
+                let ch = notch_phys_f(st.expanded_h).max(1);
+                if cw != st.child_w || ch != st.child_h {
+                    st.child_w = cw;
+                    st.child_h = ch;
+                    Some((child, cw, ch))
+                } else {
+                    None
+                }
             } else {
-                0.0
+                None
             }
         } else {
-            ((st.peek_paused_rem_ms as f32) / (peek_ttl_ms as f32)).clamp(0.0, 1.0)
-        }
-    } else {
-        0.0
-    };
-    let webview_ready = st.expanded
-        && !st.webview_initializing
-        && st
-            .child_hwnd
-            .map(|c| unsafe { IsWindow(Some(c)).as_bool() && IsWindowVisible(c).as_bool() })
-            .unwrap_or(false);
-    st.renderer.render(
-        win_w,
-        win_h,
-        pad_x_log as f32,
-        pad_top_log as f32,
-        cur_w as f32,
-        cur_h as f32,
-        cur_r as f32,
-        st.solid,
-        st.expanded,
-        webview_ready,
-        st.hovered,
-        st.peeking,
-        peek_prog,
-        &st.data,
-        st.t0,
-    );
-}
+            None
+        };
 
-fn trim_working_set() {
-    unsafe {
-        extern "system" {
-            fn GetCurrentProcess() -> HANDLE;
-            fn SetProcessWorkingSetSize(
-                hProcess: HANDLE,
-                dwMinimumWorkingSetSize: usize,
-                dwMaximumWorkingSetSize: usize,
-            ) -> i32;
+        let settled = (st.spring_w.pos - st.spring_w.target).abs() < 0.25
+            && (st.spring_h.pos - st.spring_h.target).abs() < 0.25
+            && st.spring_w.vel.abs() < 0.5
+            && st.spring_h.vel.abs() < 0.5;
+        let reduced = REDUCED_MOTION.load(std::sync::atomic::Ordering::SeqCst);
+
+        let peek_ttl_ms = st
+            .data
+            .peek
+            .as_ref()
+            .map(|p| p.ttl_ms)
+            .unwrap_or(NATIVE_PEEK_TTL_MS);
+        let peek_prog = if st.peeking {
+            if let Some(dl) = st.peek_deadline {
+                let now = Instant::now();
+                if dl > now {
+                    (dl - now).as_secs_f32() / ((peek_ttl_ms as f32) / 1000.0)
+                } else {
+                    0.0
+                }
+            } else {
+                ((st.peek_paused_rem_ms as f32) / (peek_ttl_ms as f32)).clamp(0.0, 1.0)
+            }
+        } else {
+            0.0
+        };
+        let check_child_vis = if st.expanded && !st.webview_initializing {
+            st.child_hwnd
+        } else {
+            None
+        };
+        let a11y_title = format_accessible_title(&st.data);
+        let new_window_title = if a11y_title != st.last_window_title {
+            st.last_window_title = a11y_title.clone();
+            Some(a11y_title)
+        } else {
+            None
+        };
+
+        Some(RenderPlan {
+            hwnd: st.hwnd,
+            shadow_hwnd: st.shadow_hwnd,
+            x,
+            y,
+            win_w,
+            win_h,
+            rad_px,
+            cur_w,
+            cur_h,
+            cur_r,
+            dpi,
+            solid: st.solid,
+            expanded: st.expanded,
+            hovered: st.hovered,
+            peeking: st.peeking,
+            settled,
+            reduced,
+            fullscreen_hidden: st.fullscreen_hidden,
+            move_hwnd,
+            shrinking,
+            need_topmost,
+            need_rgn,
+            shadow_redraw,
+            shadow_move,
+            child_update,
+            check_child_vis,
+            new_window_title,
+            peek_prog,
+            t0: st.t0,
+        })
+    });
+
+    let Some(p) = plan else { return };
+    if let Some(title) = &p.new_window_title {
+        let wide_t: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            let _ = SetWindowTextW(p.hwnd, PCWSTR(wide_t.as_ptr()));
         }
-        let h = GetCurrentProcess();
-        let _ = SetProcessWorkingSetSize(h, usize::MAX, usize::MAX);
     }
-}
-
-fn native_set_spring_timer(st: &mut NativeHostState, ms: u32) {
-    if ms == 0 {
-        if st.timer_ms != 0 {
-            let _ = unsafe { KillTimer(Some(st.hwnd), NATIVE_SPRING_TIMER_ID) };
-            st.timer_ms = 0;
+    let apply_geometry = || {
+        if p.move_hwnd {
+            unsafe {
+                if p.need_topmost {
+                    let topmost = HWND(-1_isize as *mut c_void);
+                    let _ = SetWindowPos(
+                        p.hwnd,
+                        Some(topmost),
+                        p.x,
+                        p.y,
+                        p.win_w,
+                        p.win_h,
+                        SWP_NOACTIVATE | SWP_NOREDRAW,
+                    );
+                } else {
+                    let _ = SetWindowPos(
+                        p.hwnd,
+                        None,
+                        p.x,
+                        p.y,
+                        p.win_w,
+                        p.win_h,
+                        SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOREDRAW,
+                    );
+                }
+            }
         }
-    } else if st.timer_ms != ms {
-        let _ = unsafe { SetTimer(Some(st.hwnd), NATIVE_SPRING_TIMER_ID, ms, None) };
-        st.timer_ms = ms;
+        if p.need_rgn {
+            let _ = apply_exact_round_rgn(p.hwnd, 0, 0, p.win_w, p.win_h, p.rad_px, false);
+        }
+        if let Some((child, cw, ch)) = p.child_update {
+            native_position_webview_child_raw(child, cw, ch);
+        }
+        if let Some(sh) = p.shadow_hwnd {
+            if !p.fullscreen_hidden && (p.shadow_redraw || p.shadow_move) {
+                update_shadow_layered(
+                    sh,
+                    p.hwnd,
+                    p.x,
+                    p.y,
+                    p.win_w,
+                    p.win_h,
+                    (p.cur_r * (p.dpi as f64) / 96.0) as f32,
+                    p.hovered,
+                    p.expanded,
+                    p.dpi,
+                    p.shadow_redraw,
+                    p.need_topmost || p.move_hwnd,
+                );
+            }
+        }
+    };
+    if p.fullscreen_hidden {
+        apply_geometry();
+        return;
+    }
+    let webview_ready = p
+        .check_child_vis
+        .map(|c| unsafe { IsWindow(Some(c)).as_bool() && IsWindowVisible(c).as_bool() })
+        .unwrap_or(false);
+
+    let draw_frame = || {
+        NATIVE_HOST.with(|cell| {
+            if let Some(st) = cell.borrow_mut().as_mut() {
+                st.renderer.render(
+                    p.win_w,
+                    p.win_h,
+                    p.cur_w as f32,
+                    p.cur_h as f32,
+                    p.cur_r as f32,
+                    p.solid,
+                    p.expanded,
+                    webview_ready,
+                    p.hovered,
+                    p.peeking,
+                    p.peek_prog,
+                    p.settled,
+                    p.reduced,
+                    &st.data,
+                    p.t0,
+                );
+            }
+        });
+    };
+
+    // Skip redundant parent D2D clears once the expanded WebView2 child is settled and covers the window.
+    let skip_parent_draw =
+        p.expanded && webview_ready && p.settled && !p.move_hwnd && !p.need_rgn && !p.shrinking;
+
+    // When shrinking, present the new smaller frame first while the old window/region is intact
+    // so there is no 1-frame clip/blank flash; when growing, expand geometry then paint immediately.
+    if p.shrinking {
+        draw_frame();
+        apply_geometry();
+    } else {
+        apply_geometry();
+        if !skip_parent_draw {
+            draw_frame();
+        }
     }
 }
 
 fn native_snap_and_render() {
-    NATIVE_HOST.with(|cell| {
-        if let Some(st) = cell.borrow_mut().as_mut() {
-            native_render_st(st);
-            native_set_spring_timer(st, 8);
-        }
+    let timer_op = NATIVE_HOST.with(|cell| {
+        cell.borrow_mut()
+            .as_mut()
+            .and_then(|st| native_plan_timer(st, 8))
     });
+    if let Some((h, ms)) = timer_op {
+        native_apply_timer(h, ms);
+    }
+    native_render();
 }
 
 fn native_step_timer() {
-    let mut keep_running = false;
     let mut dismiss_peek = false;
-    NATIVE_HOST.with(|cell| {
-        if let Some(st) = cell.borrow_mut().as_mut() {
-            let now = Instant::now();
-            let dt = (now - st.last_tick).as_secs_f64().clamp(0.001, 0.032);
-            st.last_tick = now;
+    let mut should_render = true;
+    let timer_op = NATIVE_HOST.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let st = borrow.as_mut()?;
+        let now = Instant::now();
+        let dt = (now - st.last_tick).as_secs_f64().clamp(0.001, 0.032);
+        st.last_tick = now;
 
-            if st.peeking && !st.expanded {
-                if let Some(dl) = st.peek_deadline {
-                    if now >= dl {
-                        dismiss_peek = true;
-                        st.peeking = false;
-                        st.first_run_peek = false;
-                        st.peek_deadline = None;
-                        native_apply_collapsed_targets(st);
-                    } else {
-                        keep_running = true;
-                    }
-                }
-            }
-
-            let mut springs_moving = false;
-            let reduced = REDUCED_MOTION.load(std::sync::atomic::Ordering::SeqCst);
-            if reduced {
-                st.spring_w.snap(st.spring_w.target);
-                st.spring_h.snap(st.spring_h.target);
-                st.spring_r.snap(st.spring_r.target);
-            } else {
-                let mw = st.spring_w.step(dt, 400.0, 34.0, 0.2);
-                let mh = st.spring_h.step(dt, 420.0, 34.0, 0.2);
-                let mr = st.spring_r.step(dt, 420.0, 34.0, 0.15);
-                if mw || mh || mr {
-                    springs_moving = true;
+        let mut keep_running = false;
+        let mut peek_rem_ms: Option<u32> = None;
+        if st.peeking && !st.expanded {
+            if let Some(dl) = st.peek_deadline {
+                if now >= dl {
+                    dismiss_peek = true;
+                    st.peeking = false;
+                    st.first_run_peek = false;
+                    st.peek_deadline = None;
+                    native_apply_collapsed_targets(st);
+                } else {
                     keep_running = true;
+                    peek_rem_ms = Some((dl - now).as_millis().clamp(16, 60_000) as u32);
                 }
-            }
-
-            let animating_lamp =
-                !st.expanded && (st.data.lamp == NativeLamp::Live || st.data.pulse || st.peeking);
-            if animating_lamp {
-                keep_running = true;
-            }
-            native_render_st(st);
-            if !keep_running {
-                native_set_spring_timer(st, 0);
-            } else if springs_moving {
-                native_set_spring_timer(st, 8);
-            } else {
-                native_set_spring_timer(st, 33);
-            }
-            if dismiss_peek {
-                logf!("NOTCH_PEEK_DISMISSED reason=timeout");
             }
         }
+
+        let mut springs_moving = false;
+        let reduced = REDUCED_MOTION.load(std::sync::atomic::Ordering::SeqCst);
+        if reduced {
+            let changed = (st.spring_w.pos - st.spring_w.target).abs() > 0.01
+                || (st.spring_h.pos - st.spring_h.target).abs() > 0.01
+                || (st.spring_r.pos - st.spring_r.target).abs() > 0.01;
+            st.spring_w.snap(st.spring_w.target);
+            st.spring_h.snap(st.spring_h.target);
+            st.spring_r.snap(st.spring_r.target);
+            should_render = changed || dismiss_peek;
+        } else {
+            let mw = st.spring_w.step(dt, 400.0, 34.0, 0.2);
+            let mh = st.spring_h.step(dt, 420.0, 34.0, 0.2);
+            let mr = st.spring_r.step(dt, 420.0, 34.0, 0.15);
+            if mw || mh || mr {
+                springs_moving = true;
+                keep_running = true;
+            }
+        }
+
+        // Under reduced motion, do not keep the 33ms lamp/progress timer running.
+        let transitioning = !reduced && st.renderer.is_transitioning();
+        if transitioning {
+            keep_running = true;
+        }
+        let quiet_live =
+            st.data.lamp == NativeLamp::Live && st.data.elapsed_text.starts_with("quiet");
+        let animating_lamp = !reduced
+            && !st.expanded
+            && ((st.data.lamp == NativeLamp::Live && !quiet_live) || st.data.pulse || st.peeking);
+        if animating_lamp {
+            keep_running = true;
+        }
+
+        let next_ms = if !keep_running {
+            0
+        } else if springs_moving || transitioning {
+            8
+        } else if animating_lamp {
+            33
+        } else {
+            peek_rem_ms.unwrap_or(0)
+        };
+        native_plan_timer(st, next_ms)
     });
+    if let Some((h, ms)) = timer_op {
+        native_apply_timer(h, ms);
+    }
+    if should_render {
+        native_render();
+    }
+    if dismiss_peek {
+        logf!("NOTCH_PEEK_DISMISSED reason=timeout");
+    }
 }
 
 fn close_webview_state() -> bool {
@@ -3362,68 +3863,121 @@ fn close_webview_state() -> bool {
 
 fn destroy_lazy_webview() {
     let closed = close_webview_state();
-    NATIVE_HOST.with(|cell| {
-        if let Some(st) = cell.borrow_mut().as_mut() {
-            let _ = unsafe { KillTimer(Some(st.hwnd), NATIVE_IDLE_DESTROY_TIMER_ID) };
-            if let Some(child) = st.child_hwnd.take() {
-                if unsafe { IsWindow(Some(child)) }.as_bool() {
-                    let _ = unsafe { DestroyWindow(child) };
-                }
-            }
-            st.child_w = 0;
-            st.child_h = 0;
-            if let Some(dir) = st.notch_dir.take() {
-                let _ = std::fs::remove_dir_all(dir);
-            }
-            st.webview_initializing = false;
-        }
+    let cleanup = NATIVE_HOST.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let st = borrow.as_mut()?;
+        st.child_w = 0;
+        st.child_h = 0;
+        st.webview_initializing = false;
+        Some((st.hwnd, st.child_hwnd.take(), st.notch_dir.take()))
     });
+    if let Some((hwnd, child_opt, dir_opt)) = cleanup {
+        unsafe {
+            let _ = KillTimer(Some(hwnd), NATIVE_IDLE_DESTROY_TIMER_ID);
+        }
+        if let Some(child) = child_opt {
+            if unsafe { IsWindow(Some(child)) }.as_bool() {
+                let _ = unsafe { DestroyWindow(child) };
+            }
+        }
+        if let Some(dir) = dir_opt {
+            remove_dir_best_effort(&dir);
+        }
+    }
     if closed {
         logf!("NOTCH_WEBVIEW_IDLE_DESTROYED");
-        trim_working_set();
     }
+}
+
+fn show_native_notice_peek(headline: &str, detail: &str, ttl_ms: u64) {
+    let timer_op = NATIVE_HOST.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let st = borrow.as_mut()?;
+        let (pw, ph) = native_peek_size_clamped(st.work);
+        st.data.peek = Some(NativePeekInfo {
+            session_id: String::new(),
+            lamp: NativeLamp::Quiet,
+            headline: headline.to_string(),
+            source: String::new(),
+            label: detail.to_string(),
+            evidence: String::new(),
+            tone: NativeCheckTone::None,
+            asserted: false,
+            ttl_ms,
+        });
+        st.expanded = false;
+        st.peeking = true;
+        st.first_run_peek = false;
+        st.peek_paused_rem_ms = ttl_ms;
+        st.peek_deadline = if st.hovered {
+            None
+        } else {
+            Some(Instant::now() + Duration::from_millis(ttl_ms))
+        };
+        st.spring_w.target = pw;
+        st.spring_h.target = ph;
+        st.spring_r.target = 22.0;
+        st.last_tick = Instant::now();
+        native_plan_timer(st, 8)
+    });
+    if let Some((h, ms)) = timer_op {
+        native_apply_timer(h, ms);
+    }
+    native_render();
 }
 
 fn ensure_lazy_webview_and_show() {
     let params = NATIVE_HOST.with(|cell| {
         let mut borrow = cell.borrow_mut();
         let st = borrow.as_mut()?;
-        let _ = unsafe { KillTimer(Some(st.hwnd), NATIVE_IDLE_DESTROY_TIMER_ID) };
         Some((
             st.hwnd,
             st.pipe_name.clone(),
             st.solid,
-            st.com_initialized,
             st.child_hwnd,
             st.data.priority_session_id.clone(),
             st.webview_initializing,
             st.expanded_w,
             st.expanded_h,
+            st.work,
         ))
     });
     let Some((
         parent_hwnd,
         pipe_name,
         solid,
-        com_done,
         existing_child,
         sid_opt,
         in_flight,
         exp_w,
         exp_h,
+        work,
     )) = params
     else {
         return;
     };
+    unsafe {
+        let _ = KillTimer(Some(parent_hwnd), NATIVE_IDLE_DESTROY_TIMER_ID);
+    }
 
     let already_warm = CONTROLLER.with(|c| c.borrow().is_some());
     if already_warm {
-        NATIVE_HOST.with(|cell| {
-            if let Some(st) = cell.borrow_mut().as_mut() {
-                native_position_webview_child(st, exp_w, exp_h);
-            }
-        });
+        let cw = notch_phys_f(exp_w).max(1);
+        let ch = notch_phys_f(exp_h).max(1);
         if let Some(child) = existing_child {
+            let need_pos = NATIVE_HOST.with(|cell| {
+                if let Some(st) = cell.borrow_mut().as_mut() {
+                    if st.child_w != cw || st.child_h != ch {
+                        st.child_w = cw;
+                        st.child_h = ch;
+                        return true;
+                    }
+                }
+                false
+            });
+            if need_pos {
+                native_position_webview_child_raw(child, cw, ch);
+            }
             unsafe {
                 let _ = ShowWindow(child, SW_SHOW);
                 let _ = SetForegroundWindow(parent_hwnd);
@@ -3435,17 +3989,19 @@ fn ensure_lazy_webview_and_show() {
                 let _ = unsafe { ctrl.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC) };
             }
         });
-        NATIVE_HOST.with(|cell| {
-            if let Some(st) = cell.borrow_mut().as_mut() {
-                native_render_st(st);
-            }
-        });
+        native_render();
         BRIDGE_WEBVIEW.with(|w| {
             if let Some(wv) = w.borrow().as_ref() {
+                let dpi = NOTCH_DPI.load(std::sync::atomic::Ordering::SeqCst).max(96);
+                let (lim_w, lim_h) = native_work_limits_log(work, dpi);
+                let max_w = (DEFAULT_NOTCH_W as f64).min(lim_w);
+                let max_h = NOTCH_H_MAX.min(lim_h);
                 let msg = serde_json::json!({
                     "type": "awr-native-select",
                     "sid": sid_opt,
-                    "expanded": true
+                    "expanded": true,
+                    "maxh": max_h,
+                    "maxw": max_w
                 })
                 .to_string();
                 post_web_message_json(wv, &msg);
@@ -3458,17 +4014,20 @@ fn ensure_lazy_webview_and_show() {
         return;
     }
 
-    NATIVE_HOST.with(|cell| {
+    let need_com = NATIVE_HOST.with(|cell| {
         if let Some(st) = cell.borrow_mut().as_mut() {
             st.webview_initializing = true;
-            if !st.com_initialized
-                && unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok()
-            {
+            return !st.com_initialized;
+        }
+        false
+    });
+    if need_com && unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok() {
+        NATIVE_HOST.with(|cell| {
+            if let Some(st) = cell.borrow_mut().as_mut() {
                 st.com_initialized = true;
             }
-        }
-    });
-    let _ = com_done;
+        });
+    }
 
     let child_class = w!("AwrLazyWebViewHost");
     extern "system" fn lazy_child_proc(
@@ -3477,6 +4036,9 @@ fn ensure_lazy_webview_and_show() {
         w_param: WPARAM,
         l_param: LPARAM,
     ) -> LRESULT {
+        if msg == WM_ERASEBKGND {
+            return LRESULT(1);
+        }
         unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) }
     }
     unsafe {
@@ -3487,16 +4049,18 @@ fn ensure_lazy_webview_and_show() {
         };
         RegisterClassW(&wc);
     }
+    let child_w_px = notch_phys_f(exp_w).max(1);
+    let child_h_px = notch_phys_f(exp_h).max(1);
     let child_hwnd = match unsafe {
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
             child_class,
             w!("AwrNotchCard"),
-            WS_CHILD,
+            WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
             0,
             0,
-            notch_phys_f(exp_w),
-            notch_phys_f(exp_h),
+            child_w_px,
+            child_h_px,
             Some(parent_hwnd),
             None,
             None,
@@ -3511,41 +4075,65 @@ fn ensure_lazy_webview_and_show() {
                     st.webview_initializing = false;
                 }
             });
+            show_native_notice_peek(
+                "Expanded card unavailable",
+                "WebView2 Runtime required",
+                5500,
+            );
             return;
         }
     };
 
     let init_t0 = Instant::now();
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let notch_dir =
-        std::env::temp_dir().join(format!("awr-notch-lazy-{}-{nonce:x}", std::process::id()));
     NATIVE_HOST.with(|cell| {
         if let Some(st) = cell.borrow_mut().as_mut() {
             st.child_hwnd = Some(child_hwnd);
+            st.child_w = child_w_px;
+            st.child_h = child_h_px;
         }
     });
-    if std::fs::create_dir(&notch_dir).is_err()
-        || std::fs::write(notch_dir.join("notch.html"), NOTCH_HTML.as_bytes()).is_err()
-    {
-        logerr!("LAZY_WEBVIEW_DIR_FAILED path={}", notch_dir.display());
-        let _ = std::fs::remove_dir_all(&notch_dir);
-        destroy_lazy_webview();
-        native_collapse();
-        return;
-    }
 
-    NATIVE_HOST.with(|cell| {
-        if let Some(st) = cell.borrow_mut().as_mut() {
-            st.notch_dir = Some(notch_dir.clone());
-            native_position_webview_child(st, st.spring_w.target, st.spring_h.target);
+    // Only write notch.html to a temp dir when a test override path is explicitly configured.
+    let override_path = if test_mode() {
+        std::env::var("AWR_SHELL_NOTCH_HTML")
+            .ok()
+            .filter(|p| !p.is_empty())
+    } else {
+        None
+    };
+    let mut disk_dir: Option<std::path::PathBuf> = None;
+    let mut in_memory_html: Option<&'static [u8]> = Some(NOTCH_HTML.as_bytes());
+    if let Some(p) = override_path.as_deref() {
+        if let Ok(override_html) = std::fs::read_to_string(p) {
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let notch_dir = std::env::temp_dir()
+                .join(format!("awr-notch-lazy-{}-{nonce:x}", std::process::id()));
+            if std::fs::create_dir(&notch_dir).is_ok()
+                && std::fs::write(notch_dir.join("notch.html"), override_html.as_bytes()).is_ok()
+            {
+                disk_dir = Some(notch_dir.clone());
+                in_memory_html = None;
+                NATIVE_HOST.with(|cell| {
+                    if let Some(st) = cell.borrow_mut().as_mut() {
+                        st.notch_dir = Some(notch_dir);
+                    }
+                });
+            } else {
+                remove_dir_best_effort(&notch_dir);
+            }
         }
-    });
+    }
 
     let setup_res: BoxResult<()> = (|| {
         let env = create_environment()?;
+        if NATIVE_STOP.load(std::sync::atomic::Ordering::SeqCst)
+            || !unsafe { IsWindow(Some(child_hwnd)) }.as_bool()
+        {
+            return Err("window destroyed during webview setup".into());
+        }
         let controller = create_controller(&env, child_hwnd)?;
         CONTROLLER.with(|c| *c.borrow_mut() = Some(controller.clone()));
         let (cx, cy) = client_size(child_hwnd);
@@ -3560,7 +4148,7 @@ fn ensure_lazy_webview_and_show() {
         }
         let webview = unsafe { controller.CoreWebView2()? };
         configure_webview_settings(&webview)?;
-        install_webview_guards(&webview, &env)?;
+        install_webview_guards(&webview, &env, in_memory_html)?;
         if let Ok(c2) = controller.cast::<ICoreWebView2Controller2>() {
             let col = if solid {
                 COREWEBVIEW2_COLOR {
@@ -3579,14 +4167,16 @@ fn ensure_lazy_webview_and_show() {
             };
             let _ = unsafe { c2.SetDefaultBackgroundColor(col) };
         }
-        let dist_pw = CoTaskMemPWSTR::from(notch_dir.to_string_lossy().as_ref());
-        let webview3: ICoreWebView2_3 = webview.cast()?;
-        unsafe {
-            webview3.SetVirtualHostNameToFolderMapping(
-                w!("awr-notch.local"),
-                *dist_pw.as_ref().as_pcwstr(),
-                COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW,
-            )?;
+        if let Some(notch_dir) = &disk_dir {
+            let dist_pw = CoTaskMemPWSTR::from(notch_dir.to_string_lossy().as_ref());
+            let webview3: ICoreWebView2_3 = webview.cast()?;
+            unsafe {
+                webview3.SetVirtualHostNameToFolderMapping(
+                    w!("awr-notch.local"),
+                    *dist_pw.as_ref().as_pcwstr(),
+                    COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW,
+                )?;
+            }
         }
         register_bridge(&webview, &pipe_name, parent_hwnd)?;
         add_script_on_document_created(&webview, SHIM_JS)?;
@@ -3613,19 +4203,35 @@ fn ensure_lazy_webview_and_show() {
         {
             nav_url.push_str("&smoke=1");
         }
-        nav_url.push_str(&format!("&maxh={NOTCH_H_MAX}"));
+        let dpi = NOTCH_DPI.load(std::sync::atomic::Ordering::SeqCst).max(96);
+        let (lim_w, lim_h) = native_work_limits_log(work, dpi);
+        let max_w = (DEFAULT_NOTCH_W as f64).min(lim_w);
+        let max_h = NOTCH_H_MAX.min(lim_h);
+        nav_url.push_str(&format!("&maxh={max_h:.0}&maxw={max_w:.0}"));
         unsafe {
             webview.add_NavigationCompleted(&nav_handler, &mut nav_token)?;
             let url_pw = CoTaskMemPWSTR::from(nav_url.as_str());
             webview.Navigate(*url_pw.as_ref().as_pcwstr())?;
         }
-        if let Err(e) = wait_nav_bounded(rx) {
+        if let Err(e) = wait_nav_bounded(rx, Some(child_hwnd)) {
             logf!("NAVIGATION_FAILED error={e}");
             return Err(e);
+        }
+        if NATIVE_STOP.load(std::sync::atomic::Ordering::SeqCst)
+            || !unsafe { IsWindow(Some(child_hwnd)) }.as_bool()
+        {
+            return Err("window destroyed during navigation".into());
         }
         unsafe {
             let _ = webview.remove_NavigationCompleted(nav_token);
         }
+        let vp_msg = serde_json::json!({
+            "type": "awr-viewport",
+            "maxh": max_h,
+            "maxw": max_w
+        })
+        .to_string();
+        post_web_message_json(&webview, &vp_msg);
         let rung = if solid { "page" } else { "transparent" };
         post_web_message_json(
             &webview,
@@ -3654,8 +4260,23 @@ fn ensure_lazy_webview_and_show() {
 
     if let Err(e) = setup_res {
         logerr!("LAZY_WEBVIEW_INIT_FAILED {e}");
+        let shutting_down = NATIVE_STOP.load(std::sync::atomic::Ordering::SeqCst)
+            || !unsafe { IsWindow(Some(parent_hwnd)) }.as_bool();
         destroy_lazy_webview();
-        native_collapse();
+        if !shutting_down {
+            show_native_notice_peek(
+                "Expanded card unavailable",
+                "WebView2 Runtime required",
+                5500,
+            );
+        }
+        return;
+    }
+
+    if NATIVE_STOP.load(std::sync::atomic::Ordering::SeqCst)
+        || !unsafe { IsWindow(Some(child_hwnd)) }.as_bool()
+    {
+        destroy_lazy_webview();
         return;
     }
 
@@ -3664,11 +4285,21 @@ fn ensure_lazy_webview_and_show() {
         init_t0.elapsed().as_millis()
     );
     if still_expanded {
-        NATIVE_HOST.with(|cell| {
+        let cw = notch_phys_f(exp_w).max(1);
+        let ch = notch_phys_f(exp_h).max(1);
+        let need_pos = NATIVE_HOST.with(|cell| {
             if let Some(st) = cell.borrow_mut().as_mut() {
-                native_position_webview_child(st, st.expanded_w, st.expanded_h);
+                if st.child_w != cw || st.child_h != ch {
+                    st.child_w = cw;
+                    st.child_h = ch;
+                    return true;
+                }
             }
+            false
         });
+        if need_pos {
+            native_position_webview_child_raw(child_hwnd, cw, ch);
+        }
         unsafe {
             let _ = ShowWindow(child_hwnd, SW_SHOW);
             let _ = SetForegroundWindow(parent_hwnd);
@@ -3679,11 +4310,7 @@ fn ensure_lazy_webview_and_show() {
                 let _ = unsafe { ctrl.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC) };
             }
         });
-        NATIVE_HOST.with(|cell| {
-            if let Some(st) = cell.borrow_mut().as_mut() {
-                native_render_st(st);
-            }
-        });
+        native_render();
     } else {
         unsafe {
             let _ = ShowWindow(child_hwnd, SW_HIDE);
@@ -3692,91 +4319,111 @@ fn ensure_lazy_webview_and_show() {
 }
 
 fn native_expand() {
-    let changed = NATIVE_HOST.with(|cell| {
+    let plan = NATIVE_HOST.with(|cell| {
         let mut borrow = cell.borrow_mut();
-        let Some(st) = borrow.as_mut() else {
-            return false;
-        };
+        let st = borrow.as_mut()?;
         if st.expanded {
-            return false;
+            return None;
         }
+        let dpi = NOTCH_DPI.load(std::sync::atomic::Ordering::SeqCst).max(96);
+        let (ew, eh) = clamp_viewport_dims(st.expanded_w, st.expanded_h, st.work, dpi);
+        st.expanded_w = ew;
+        st.expanded_h = eh;
         st.expanded = true;
         st.peeking = false;
         st.first_run_peek = false;
         st.peek_deadline = None;
+        let was_fs_hidden = st.fullscreen_hidden;
+        if was_fs_hidden {
+            st.fullscreen_hidden = false;
+            st.need_topmost = true;
+        }
         st.spring_w.target = st.expanded_w;
         st.spring_h.target = st.expanded_h;
         st.spring_r.target = NOTCH_R_CARD;
         st.last_tick = Instant::now();
-        let _ = unsafe { KillTimer(Some(st.hwnd), NATIVE_IDLE_DESTROY_TIMER_ID) };
-        native_set_spring_timer(st, 8);
-        native_render_st(st);
-        true
+        let timer_op = native_plan_timer(st, 8);
+        Some((st.hwnd, st.shadow_hwnd, was_fs_hidden, timer_op))
     });
-    if changed {
-        logf!("NOTCH_EXPANDED mode=lazy");
-        ensure_lazy_webview_and_show();
+    let Some((hwnd, shadow_hwnd, was_fs_hidden, timer_op)) = plan else {
+        return;
+    };
+    unsafe {
+        let _ = KillTimer(Some(hwnd), NATIVE_IDLE_DESTROY_TIMER_ID);
+        if was_fs_hidden {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            if let Some(sh) = shadow_hwnd {
+                let _ = ShowWindow(sh, SW_SHOWNOACTIVATE);
+            }
+        }
     }
+    if let Some((h, ms)) = timer_op {
+        native_apply_timer(h, ms);
+    }
+    native_render();
+    logf!("NOTCH_EXPANDED mode=lazy");
+    ensure_lazy_webview_and_show();
 }
 
 fn native_collapse() {
-    let collapsed = NATIVE_HOST.with(|cell| {
+    let plan = NATIVE_HOST.with(|cell| {
         let mut borrow = cell.borrow_mut();
-        let Some(st) = borrow.as_mut() else {
-            return false;
-        };
+        let st = borrow.as_mut()?;
         if !st.expanded {
-            return false;
+            return None;
         }
         st.expanded = false;
-        if let Some(child) = st.child_hwnd {
-            unsafe {
-                let _ = ShowWindow(child, SW_HIDE);
-            }
-        }
-        CONTROLLER.with(|c| {
-            if let Some(ctrl) = c.borrow().as_ref() {
-                let _ = unsafe { ctrl.SetIsVisible(false) };
-            }
-        });
-        let max_cw = native_collapsed_max_w(st.work, st.solid);
+        let max_cw = native_collapsed_max_w(st.work);
         st.collapsed_w = st.renderer.measure_collapsed_width(&st.data, max_cw);
         native_apply_collapsed_targets(st);
         st.last_tick = Instant::now();
-        native_set_spring_timer(st, 8);
-        let _ = unsafe {
-            SetTimer(
-                Some(st.hwnd),
-                NATIVE_IDLE_DESTROY_TIMER_ID,
-                st.idle_destroy_ms,
-                None,
-            )
-        };
-        native_render_st(st);
-        true
+        let timer_op = native_plan_timer(st, 8);
+        Some((st.hwnd, st.child_hwnd, st.idle_destroy_ms, timer_op))
     });
-    if collapsed {
-        logf!("NOTCH_COLLAPSED");
-        native_wake_poller();
+    let Some((hwnd, child_opt, idle_ms, timer_op)) = plan else {
+        return;
+    };
+    if let Some(child) = child_opt {
+        unsafe {
+            let _ = ShowWindow(child, SW_HIDE);
+        }
     }
+    CONTROLLER.with(|c| {
+        if let Some(ctrl) = c.borrow().as_ref() {
+            let _ = unsafe { ctrl.SetIsVisible(false) };
+        }
+    });
+    if let Some((h, ms)) = timer_op {
+        native_apply_timer(h, ms);
+    }
+    unsafe {
+        let _ = SetTimer(Some(hwnd), NATIVE_IDLE_DESTROY_TIMER_ID, idle_ms, None);
+    }
+    native_render();
+    logf!("NOTCH_COLLAPSED");
+    native_wake_poller();
 }
 
 fn dismiss_native_peek() {
-    NATIVE_HOST.with(|cell| {
-        if let Some(st) = cell.borrow_mut().as_mut() {
-            if !st.peeking {
-                return;
-            }
-            st.peeking = false;
-            st.first_run_peek = false;
-            st.peek_deadline = None;
-            native_apply_collapsed_targets(st);
-            st.last_tick = Instant::now();
-            native_set_spring_timer(st, 8);
-            native_render_st(st);
-            logf!("NOTCH_PEEK_DISMISSED reason=user");
+    let timer_op = NATIVE_HOST.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let st = borrow.as_mut()?;
+        if !st.peeking {
+            return None;
         }
+        st.peeking = false;
+        st.first_run_peek = false;
+        st.peek_deadline = None;
+        native_apply_collapsed_targets(st);
+        st.last_tick = Instant::now();
+        Some(native_plan_timer(st, 8))
     });
+    let Some(op) = timer_op else { return };
+    if let Some((h, ms)) = op {
+        native_apply_timer(h, ms);
+    }
+    native_render();
+    logf!("NOTCH_PEEK_DISMISSED reason=user");
 }
 
 fn handle_native_data_update() {
@@ -3786,6 +4433,9 @@ fn handle_native_data_update() {
     let Some(mut data) = latest else { return };
     let mut trigger_autoexpand = false;
     let mut notify_webview = false;
+    let mut need_render = false;
+    let mut timer_op: Option<(HWND, u32)> = None;
+    let mut peek_logged = false;
     NATIVE_HOST.with(|cell| {
         let mut borrow = cell.borrow_mut();
         let Some(st) = borrow.as_mut() else { return };
@@ -3795,16 +4445,27 @@ fn handle_native_data_update() {
         }
         let incoming_offline = data.lamp == NativeLamp::Offline;
         let keep_first_run = incoming_offline && st.peeking && st.first_run_peek && !st.expanded;
+        let body_changed = !data.same_body(&st.data);
+        let clearing_peek = incoming_offline && !keep_first_run && st.peeking;
+
+        if !body_changed && peek_opt.is_none() && !clearing_peek {
+            return;
+        }
+
         let prior_peek = if st.peeking && (!incoming_offline || keep_first_run) {
             st.data.peek.clone()
         } else {
             None
         };
-        let max_cw = native_collapsed_max_w(st.work, st.solid);
-        let new_collapsed_w = st.renderer.measure_collapsed_width(&data, max_cw);
+        let new_collapsed_w = if body_changed {
+            let max_cw = native_collapsed_max_w(st.work);
+            st.renderer.measure_collapsed_width(&data, max_cw)
+        } else {
+            st.collapsed_w
+        };
         st.data = data;
         st.data.peek = peek_opt.clone().or(prior_peek);
-        if incoming_offline && !keep_first_run {
+        if clearing_peek {
             st.peeking = false;
             st.first_run_peek = false;
             st.peek_deadline = None;
@@ -3812,10 +4473,11 @@ fn handle_native_data_update() {
         }
         st.collapsed_w = new_collapsed_w;
         if st.expanded {
-            notify_webview = st.child_hwnd.is_some() && !st.webview_initializing;
+            notify_webview = body_changed && st.child_hwnd.is_some() && !st.webview_initializing;
         } else {
             if let Some(pk) = peek_opt {
                 let ttl_ms = pk.ttl_ms;
+                let (pw, ph) = native_peek_size_clamped(st.work);
                 st.data.peek = Some(pk);
                 st.peeking = true;
                 st.first_run_peek = false;
@@ -3825,16 +4487,16 @@ fn handle_native_data_update() {
                 } else {
                     Some(Instant::now() + Duration::from_millis(ttl_ms))
                 };
-                st.spring_w.target = NATIVE_PEEK_W;
-                st.spring_h.target = NATIVE_PEEK_H;
+                st.spring_w.target = pw;
+                st.spring_h.target = ph;
                 st.spring_r.target = 22.0;
-                logf!("NOTCH_PEEK active=true source=native");
+                peek_logged = true;
             } else if !st.peeking {
                 native_apply_collapsed_targets(st);
             }
             st.last_tick = Instant::now();
-            native_set_spring_timer(st, 8);
-            native_render_st(st);
+            timer_op = native_plan_timer(st, 8);
+            need_render = true;
         }
         if st.autoexpand_pending
             && !st.autoexpand_done
@@ -3846,6 +4508,15 @@ fn handle_native_data_update() {
             trigger_autoexpand = true;
         }
     });
+    if peek_logged {
+        logf!("NOTCH_PEEK active=true source=native");
+    }
+    if let Some((h, ms)) = timer_op {
+        native_apply_timer(h, ms);
+    }
+    if need_render {
+        native_render();
+    }
     if trigger_autoexpand {
         native_expand();
     }
@@ -3866,33 +4537,26 @@ fn first_run_peek_copy(
     if plugin_state == "connected" && !spool_found {
         (
             "OpenCode bridge connected",
-            "Restart OpenCode or start a session · Click to open",
+            "Start a session · Click to open",
             6500,
         )
     } else if opencode_found && plugin_state != "connected" {
-        (
-            "Agent Work Receipt ready",
-            "Click to connect OpenCode bridge & open receipts",
-            6500,
-        )
+        ("Agent Work Receipt ready", "Click to install bridge", 6500)
     } else {
-        (
-            "Agent Work Receipt ready",
-            "Click to view your local work receipts",
-            5500,
-        )
+        ("Agent Work Receipt ready", "Click to open", 5500)
     }
 }
 
 fn show_first_run_peek() {
-    let (plugin_state, opencode_found, spool_found) = detect_opencode_plugin_state();
+    let (plugin_state, opencode_found, spool_found, _) = cached_plugin_state();
     let (headline, detail, ttl_ms) = first_run_peek_copy(plugin_state, opencode_found, spool_found);
-    NATIVE_HOST.with(|cell| {
+    let timer_op = NATIVE_HOST.with(|cell| {
         let mut borrow = cell.borrow_mut();
-        let Some(st) = borrow.as_mut() else { return };
+        let st = borrow.as_mut()?;
         if st.expanded || st.peeking || st.prefs.mute_peeks {
-            return;
+            return None;
         }
+        let (pw, ph) = native_peek_size_clamped(st.work);
         st.data.peek = Some(NativePeekInfo {
             session_id: String::new(),
             lamp: NativeLamp::Quiet,
@@ -3901,6 +4565,7 @@ fn show_first_run_peek() {
             label: detail.to_string(),
             evidence: String::new(),
             tone: NativeCheckTone::None,
+            asserted: false,
             ttl_ms,
         });
         st.peeking = true;
@@ -3911,14 +4576,118 @@ fn show_first_run_peek() {
         } else {
             Some(Instant::now() + Duration::from_millis(ttl_ms))
         };
-        st.spring_w.target = NATIVE_PEEK_W;
-        st.spring_h.target = NATIVE_PEEK_H;
+        st.spring_w.target = pw;
+        st.spring_h.target = ph;
         st.spring_r.target = 22.0;
         st.last_tick = Instant::now();
-        native_set_spring_timer(st, 8);
-        native_render_st(st);
-        logf!("NOTCH_FIRST_RUN_PEEK active=true ttl_ms={ttl_ms}");
+        Some(native_plan_timer(st, 8))
     });
+    let Some(op) = timer_op else { return };
+    if let Some((h, ms)) = op {
+        native_apply_timer(h, ms);
+    }
+    native_render();
+    logf!("NOTCH_FIRST_RUN_PEEK active=true ttl_ms={ttl_ms}");
+}
+
+fn check_fullscreen_auto_hide() {
+    if test_mode() {
+        return;
+    }
+    let state = unsafe { SHQueryUserNotificationState() };
+    let is_fs = matches!(
+        state,
+        Ok(QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE)
+    );
+    let action = NATIVE_HOST.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let st = borrow.as_mut()?;
+        if is_fs && !st.expanded && !st.fullscreen_hidden {
+            st.fullscreen_hidden = true;
+            Some((st.hwnd, st.shadow_hwnd, false))
+        } else if (!is_fs || st.expanded) && st.fullscreen_hidden {
+            st.fullscreen_hidden = false;
+            st.need_topmost = true;
+            Some((st.hwnd, st.shadow_hwnd, true))
+        } else {
+            None
+        }
+    });
+    if let Some((hwnd, shadow_hwnd, show)) = action {
+        unsafe {
+            let cmd = if show { SW_SHOWNOACTIVATE } else { SW_HIDE };
+            let _ = ShowWindow(hwnd, cmd);
+            if let Some(sh) = shadow_hwnd {
+                let _ = ShowWindow(sh, cmd);
+            }
+        }
+        if show {
+            native_render();
+        }
+    }
+}
+
+fn refresh_work_and_dims(hwnd: HWND, new_dpi: u32, log_tag: &str) {
+    let clamped_dpi = new_dpi.max(96);
+    NOTCH_DPI.store(clamped_dpi, std::sync::atomic::Ordering::SeqCst);
+    let work = notch_work_rect(hwnd);
+    let mut expanded_now = false;
+    let timer_op = NATIVE_HOST.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let st = borrow.as_mut()?;
+        st.renderer.set_dpi(clamped_dpi);
+        st.work = work;
+        let (ew, eh) = clamp_viewport_dims(st.expanded_w, st.expanded_h, work, clamped_dpi);
+        st.expanded_w = ew;
+        st.expanded_h = eh;
+        expanded_now = st.expanded;
+        let max_cw = native_collapsed_max_w(work);
+        st.collapsed_w = st.renderer.measure_collapsed_width(&st.data, max_cw);
+        if st.expanded {
+            st.spring_w.target = st.expanded_w;
+            st.spring_h.target = st.expanded_h;
+        } else if st.peeking {
+            let (pw, ph) = native_peek_size_clamped(work);
+            st.spring_w.target = pw;
+            st.spring_h.target = ph;
+        } else {
+            native_apply_collapsed_targets(st);
+        }
+        st.need_topmost = true;
+        st.last_tick = Instant::now();
+        native_plan_timer(st, 8)
+    });
+    if expanded_now {
+        BRIDGE_WEBVIEW.with(|w| {
+            if let Some(wv) = w.borrow().as_ref() {
+                let (lim_w, lim_h) = native_work_limits_log(work, clamped_dpi);
+                let vp_msg = serde_json::json!({
+                    "type": "awr-viewport",
+                    "maxh": NOTCH_H_MAX.min(lim_h),
+                    "maxw": (DEFAULT_NOTCH_W as f64).min(lim_w)
+                })
+                .to_string();
+                post_web_message_json(wv, &vp_msg);
+            }
+        });
+    }
+    if let Some((h, ms)) = timer_op {
+        native_apply_timer(h, ms);
+    }
+    native_render();
+    logf!("{log_tag} dpi={clamped_dpi}");
+}
+
+extern "system" fn shadow_window_proc(
+    hwnd: HWND,
+    msg: u32,
+    w_param: WPARAM,
+    l_param: LPARAM,
+) -> LRESULT {
+    if msg == WM_NCHITTEST {
+        return LRESULT(HTTRANSPARENT as isize);
+    }
+    unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) }
 }
 
 extern "system" fn native_window_proc(
@@ -3987,41 +4756,56 @@ extern "system" fn native_window_proc(
                     show_first_run_peek();
                     LRESULT(0)
                 }
+                NATIVE_FULLSCREEN_TIMER_ID => {
+                    check_fullscreen_auto_hide();
+                    LRESULT(0)
+                }
                 _ => DefWindowProcW(hwnd, msg, w_param, l_param),
             },
-            WM_NCHITTEST => {
-                let x_scr = (l_param.0 & 0xFFFF) as i16 as i32;
-                let y_scr = ((l_param.0 >> 16) & 0xFFFF) as i16 as i32;
-                let mut pt = POINT { x: x_scr, y: y_scr };
-                let _ = ScreenToClient(hwnd, &mut pt);
-                let hit = NATIVE_HOST.with(|cell| {
+            WM_MOUSEACTIVATE => {
+                let expanded = NATIVE_HOST.with(|cell| {
                     cell.borrow()
                         .as_ref()
-                        .map(|st| contains_pt(st.card_bounds_px, pt.x, pt.y))
-                        .unwrap_or(true)
+                        .map(|st| st.expanded)
+                        .unwrap_or(false)
                 });
-                if hit {
-                    LRESULT(HTCLIENT as isize)
+                if expanded {
+                    DefWindowProcW(hwnd, msg, w_param, l_param)
                 } else {
-                    LRESULT(HTTRANSPARENT as isize)
+                    LRESULT(MA_NOACTIVATE as isize)
                 }
             }
+            WM_NCHITTEST => LRESULT(HTCLIENT as isize),
+            WM_SETCURSOR => {
+                if (l_param.0 & 0xFFFF) as u16 == HTCLIENT as u16 {
+                    let expanded = NATIVE_HOST.with(|cell| {
+                        cell.borrow()
+                            .as_ref()
+                            .map(|st| st.expanded)
+                            .unwrap_or(false)
+                    });
+                    if !expanded {
+                        if let Ok(cur) = LoadCursorW(None, IDC_HAND) {
+                            let _ = SetCursor(Some(cur));
+                            return LRESULT(1);
+                        }
+                    }
+                }
+                DefWindowProcW(hwnd, msg, w_param, l_param)
+            }
             WM_MOUSEMOVE => {
+                let mut need_track = false;
+                let mut timer_op = None;
+                let mut changed = false;
                 NATIVE_HOST.with(|cell| {
                     if let Some(st) = cell.borrow_mut().as_mut() {
                         if !st.mouse_tracked {
-                            let mut tme = TRACKMOUSEEVENT {
-                                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                                dwFlags: TME_LEAVE,
-                                hwndTrack: hwnd,
-                                dwHoverTime: 0,
-                            };
-                            if TrackMouseEvent(&mut tme).is_ok() {
-                                st.mouse_tracked = true;
-                            }
+                            st.mouse_tracked = true;
+                            need_track = true;
                         }
                         if !st.hovered {
                             st.hovered = true;
+                            changed = true;
                             if st.peeking {
                                 if let Some(dl) = st.peek_deadline.take() {
                                     let now = Instant::now();
@@ -4034,19 +4818,42 @@ extern "system" fn native_window_proc(
                             }
                             native_apply_collapsed_targets(st);
                             st.last_tick = Instant::now();
-                            native_set_spring_timer(st, 8);
-                            native_render_st(st);
+                            timer_op = native_plan_timer(st, 8);
                         }
                     }
                 });
+                if need_track {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    if TrackMouseEvent(&mut tme).is_err() {
+                        NATIVE_HOST.with(|cell| {
+                            if let Some(st) = cell.borrow_mut().as_mut() {
+                                st.mouse_tracked = false;
+                            }
+                        });
+                    }
+                }
+                if let Some((h, ms)) = timer_op {
+                    native_apply_timer(h, ms);
+                }
+                if changed {
+                    native_render();
+                }
                 LRESULT(0)
             }
             WM_MOUSELEAVE => {
+                let mut changed = false;
+                let mut timer_op = None;
                 NATIVE_HOST.with(|cell| {
                     if let Some(st) = cell.borrow_mut().as_mut() {
                         st.mouse_tracked = false;
                         if st.hovered {
                             st.hovered = false;
+                            changed = true;
                             if st.peeking && st.peek_deadline.is_none() {
                                 let rem = st.peek_paused_rem_ms.max(1400);
                                 st.peek_deadline =
@@ -4054,36 +4861,115 @@ extern "system" fn native_window_proc(
                             }
                             native_apply_collapsed_targets(st);
                             st.last_tick = Instant::now();
-                            native_set_spring_timer(st, 8);
-                            native_render_st(st);
+                            timer_op = native_plan_timer(st, 8);
                         }
+                    }
+                });
+                if let Some((h, ms)) = timer_op {
+                    native_apply_timer(h, ms);
+                }
+                if changed {
+                    native_render();
+                }
+                LRESULT(0)
+            }
+            WM_LBUTTONDOWN => {
+                let x = (l_param.0 & 0xFFFF) as i16 as i32;
+                let y = ((l_param.0 >> 16) & 0xFFFF) as i16 as i32;
+                let capture = NATIVE_HOST.with(|cell| {
+                    if let Some(st) = cell.borrow_mut().as_mut() {
+                        if !st.expanded && contains_pt(st.card_bounds_px, x, y) {
+                            st.lbutton_down = true;
+                            return true;
+                        }
+                    }
+                    false
+                });
+                if capture {
+                    let _ = SetCapture(hwnd);
+                }
+                LRESULT(0)
+            }
+            WM_RBUTTONDOWN => {
+                let x = (l_param.0 & 0xFFFF) as i16 as i32;
+                let y = ((l_param.0 >> 16) & 0xFFFF) as i16 as i32;
+                let capture = NATIVE_HOST.with(|cell| {
+                    if let Some(st) = cell.borrow_mut().as_mut() {
+                        if contains_pt(st.card_bounds_px, x, y) {
+                            st.rbutton_down = true;
+                            return true;
+                        }
+                    }
+                    false
+                });
+                if capture {
+                    let _ = SetCapture(hwnd);
+                }
+                LRESULT(0)
+            }
+            WM_CAPTURECHANGED => {
+                NATIVE_HOST.with(|cell| {
+                    if let Some(st) = cell.borrow_mut().as_mut() {
+                        st.lbutton_down = false;
+                        st.rbutton_down = false;
                     }
                 });
                 LRESULT(0)
             }
             WM_RBUTTONUP => {
-                show_native_context_menu(hwnd);
+                let x = (l_param.0 & 0xFFFF) as i16 as i32;
+                let y = ((l_param.0 >> 16) & 0xFFFF) as i16 as i32;
+                let (was_down, inside, keep_capture) = NATIVE_HOST.with(|cell| {
+                    if let Some(st) = cell.borrow_mut().as_mut() {
+                        let down = st.rbutton_down;
+                        st.rbutton_down = false;
+                        return (down, contains_pt(st.card_bounds_px, x, y), st.lbutton_down);
+                    }
+                    (false, false, false)
+                });
+                if was_down && !keep_capture {
+                    let _ = ReleaseCapture();
+                }
+                if was_down && inside {
+                    show_native_context_menu(hwnd);
+                }
                 LRESULT(0)
             }
             WM_LBUTTONUP => {
                 let x = (l_param.0 & 0xFFFF) as i16 as i32;
                 let y = ((l_param.0 >> 16) & 0xFFFF) as i16 as i32;
-                let action = NATIVE_HOST.with(|cell| {
-                    let b = cell.borrow();
-                    let Some(st) = b.as_ref() else { return 0u8 };
-                    if st.peeking {
-                        let right = st.card_bounds_px.right;
-                        let top = st.card_bounds_px.top;
-                        if x >= right - notch_phys_f(34.0) && y <= top + notch_phys_f(34.0) {
-                            return 1u8;
+                let (was_down, keep_capture, action) = NATIVE_HOST.with(|cell| {
+                    let mut b = cell.borrow_mut();
+                    let Some(st) = b.as_mut() else {
+                        return (false, false, 0u8);
+                    };
+                    let down = st.lbutton_down;
+                    st.lbutton_down = false;
+                    let inside = contains_pt(st.card_bounds_px, x, y);
+                    let act = if down && inside {
+                        if st.peeking {
+                            let right = st.card_bounds_px.right;
+                            let top = st.card_bounds_px.top;
+                            if x >= right - notch_phys_f(34.0) && y <= top + notch_phys_f(34.0) {
+                                1u8
+                            } else if !st.expanded {
+                                2u8
+                            } else {
+                                0u8
+                            }
+                        } else if !st.expanded {
+                            2u8
+                        } else {
+                            0u8
                         }
-                    }
-                    if !st.expanded {
-                        2u8
                     } else {
                         0u8
-                    }
+                    };
+                    (down, st.rbutton_down, act)
                 });
+                if was_down && !keep_capture {
+                    let _ = ReleaseCapture();
+                }
                 if action == 1 {
                     dismiss_native_peek();
                 } else if action == 2 {
@@ -4101,7 +4987,10 @@ extern "system" fn native_window_proc(
                         if !st.expanded || st.webview_initializing {
                             return true;
                         }
-                        if other_hwnd == st.hwnd || st.child_hwnd == Some(other_hwnd) {
+                        if other_hwnd == st.hwnd
+                            || st.child_hwnd == Some(other_hwnd)
+                            || st.shadow_hwnd == Some(other_hwnd)
+                        {
                             return true;
                         }
                         false
@@ -4113,55 +5002,60 @@ extern "system" fn native_window_proc(
                 DefWindowProcW(hwnd, msg, w_param, l_param)
             }
             WM_DPICHANGED => {
+                // Single resize directly to centered rcWork bounds at the new DPI (no double SetWindowPos).
                 let new_dpi = ((w_param.0 & 0xFFFF) as u32).max(96);
-                NOTCH_DPI.store(new_dpi, std::sync::atomic::Ordering::SeqCst);
-                let suggested = *(l_param.0 as *const RECT);
-                let _ = SetWindowPos(
-                    hwnd,
-                    None,
-                    suggested.left,
-                    suggested.top,
-                    suggested.right - suggested.left,
-                    suggested.bottom - suggested.top,
-                    SWP_NOACTIVATE,
-                );
-                NATIVE_HOST.with(|cell| {
-                    if let Some(st) = cell.borrow_mut().as_mut() {
-                        st.renderer.set_dpi(new_dpi);
-                        st.work = notch_work_rect(hwnd);
-                        let max_cw = native_collapsed_max_w(st.work, st.solid);
-                        st.collapsed_w = st.renderer.measure_collapsed_width(&st.data, max_cw);
-                        if !st.expanded && !st.peeking {
-                            st.spring_w.target = st.collapsed_w;
-                        }
-                        st.last_tick = Instant::now();
-                        native_set_spring_timer(st, 8);
-                        native_render_st(st);
-                    }
-                });
-                logf!("NOTCH_DPI_CHANGED dpi={new_dpi}");
+                refresh_work_and_dims(hwnd, new_dpi, "NOTCH_DPI_CHANGED");
                 LRESULT(0)
             }
             WM_DISPLAYCHANGE => {
                 let new_dpi = GetDpiForWindow(hwnd).max(96);
-                NOTCH_DPI.store(new_dpi, std::sync::atomic::Ordering::SeqCst);
-                NATIVE_HOST.with(|cell| {
-                    if let Some(st) = cell.borrow_mut().as_mut() {
-                        st.renderer.set_dpi(new_dpi);
-                        st.work = notch_work_rect(hwnd);
-                        let max_cw = native_collapsed_max_w(st.work, st.solid);
-                        st.collapsed_w = st.renderer.measure_collapsed_width(&st.data, max_cw);
-                        if !st.expanded && !st.peeking {
-                            st.spring_w.target = st.collapsed_w;
-                        }
-                        st.last_tick = Instant::now();
-                        native_set_spring_timer(st, 8);
-                        native_render_st(st);
-                    }
-                });
-                logf!("NOTCH_DISPLAY_CHANGED dpi={new_dpi}");
+                refresh_work_and_dims(hwnd, new_dpi, "NOTCH_DISPLAY_CHANGED");
                 LRESULT(0)
             }
+            WM_SETTINGCHANGE => {
+                let prev_reduced = REDUCED_MOTION.load(std::sync::atomic::Ordering::SeqCst);
+                let new_reduced = query_reduced_motion();
+                REDUCED_MOTION.store(new_reduced, std::sync::atomic::Ordering::SeqCst);
+                let is_workarea = w_param.0 == SPI_SETWORKAREA.0 as usize;
+                if is_workarea {
+                    let new_dpi = GetDpiForWindow(hwnd).max(96);
+                    refresh_work_and_dims(hwnd, new_dpi, "NOTCH_WORKAREA_CHANGED");
+                } else if new_reduced != prev_reduced {
+                    let timer_op = NATIVE_HOST.with(|cell| {
+                        if let Some(st) = cell.borrow_mut().as_mut() {
+                            st.last_tick = Instant::now();
+                            return native_plan_timer(st, if new_reduced { 0 } else { 33 });
+                        }
+                        None
+                    });
+                    if let Some((h, ms)) = timer_op {
+                        native_apply_timer(h, ms);
+                    }
+                    native_render();
+                }
+                LRESULT(0)
+            }
+            WM_POWERBROADCAST => {
+                if w_param.0 == PBT_APMRESUMEAUTOMATIC as usize
+                    || w_param.0 == PBT_APMRESUMESUSPEND as usize
+                {
+                    REDUCED_MOTION
+                        .store(query_reduced_motion(), std::sync::atomic::Ordering::SeqCst);
+                    let new_dpi = GetDpiForWindow(hwnd).max(96);
+                    refresh_work_and_dims(hwnd, new_dpi, "NOTCH_POWER_RESUME");
+                    native_wake_poller();
+                }
+                DefWindowProcW(hwnd, msg, w_param, l_param)
+            }
+            WM_WTSSESSION_CHANGE => {
+                if w_param.0 == WTS_SESSION_UNLOCK as usize {
+                    let new_dpi = GetDpiForWindow(hwnd).max(96);
+                    refresh_work_and_dims(hwnd, new_dpi, "NOTCH_SESSION_UNLOCK");
+                    native_wake_poller();
+                }
+                LRESULT(0)
+            }
+            WM_ERASEBKGND => LRESULT(1),
             WM_SIZE => LRESULT(0),
             WM_CLOSE => {
                 let _ = DestroyWindow(hwnd);
@@ -4172,6 +5066,18 @@ extern "system" fn native_window_proc(
                 let _ = KillTimer(Some(hwnd), NATIVE_IDLE_DESTROY_TIMER_ID);
                 let _ = KillTimer(Some(hwnd), NATIVE_AUTOEXPAND_TIMER_ID);
                 let _ = KillTimer(Some(hwnd), NATIVE_FIRST_RUN_TIMER_ID);
+                let _ = KillTimer(Some(hwnd), NATIVE_FULLSCREEN_TIMER_ID);
+                let _ = WTSUnRegisterSessionNotification(hwnd);
+                let shadow_opt = NATIVE_HOST.with(|cell| {
+                    cell.borrow_mut()
+                        .as_mut()
+                        .and_then(|st| st.shadow_hwnd.take())
+                });
+                if let Some(sh) = shadow_opt {
+                    if IsWindow(Some(sh)).as_bool() {
+                        let _ = DestroyWindow(sh);
+                    }
+                }
                 NATIVE_STOP.store(true, std::sync::atomic::Ordering::SeqCst);
                 native_wake_poller();
                 destroy_lazy_webview();
@@ -4235,6 +5141,7 @@ struct NativeCheckEv {
     fresh: Option<String>,
     tone: NativeCheckTone,
     stale: bool,
+    asserted: bool,
     is_fail: bool,
 }
 
@@ -4315,6 +5222,7 @@ fn native_check_evidence(r: &serde_json::Value) -> Option<NativeCheckEv> {
         fresh,
         tone,
         stale,
+        asserted,
         is_fail: ekey == "fail",
     })
 }
@@ -4349,12 +5257,33 @@ fn native_is_live(s: &serde_json::Value, now_ms: i64) -> bool {
     };
     let age = now_ms - t;
     let lc = s.get("lifecycle").and_then(|v| v.as_str()).unwrap_or("");
-    if matches!(lc, "waiting_reported" | "waiting") {
+    if matches!(
+        lc,
+        "waiting_reported" | "waiting" | "active" | "running" | "started" | "updating"
+    ) {
         age <= 1_800_000
-    } else if matches!(lc, "active" | "running" | "started" | "updating") {
-        age <= 600_000
     } else {
         age <= 45_000
+    }
+}
+
+fn offline_fallback_snapshot(prev: Option<&NativeNotchData>) -> NativeNotchData {
+    if let Some(p) = prev {
+        if p.lamp == NativeLamp::Waiting {
+            let mut kept = p.clone();
+            if !kept.status_word.contains("Offline") {
+                kept.status_word.push_str(" · Offline");
+            }
+            kept.pulse = false;
+            kept.peek = None;
+            return kept;
+        }
+    }
+    NativeNotchData {
+        lamp: NativeLamp::Offline,
+        pulse: false,
+        status_word: "Daemon unreachable".to_string(),
+        ..Default::default()
     }
 }
 
@@ -4471,6 +5400,7 @@ fn build_native_snapshot(
                             .as_ref()
                             .map(|e| e.tone)
                             .unwrap_or(NativeCheckTone::Unclear),
+                        asserted: ev.as_ref().map(|e| e.asserted).unwrap_or(false),
                         ttl_ms: 5400,
                     });
                 } else if is_fail_now && !was_fail {
@@ -4496,6 +5426,7 @@ fn build_native_snapshot(
                         label: label_s,
                         evidence,
                         tone: NativeCheckTone::Fail,
+                        asserted: e.asserted,
                         ttl_ms: 5600,
                     });
                 } else if is_done && prev.is_some() && !prev_key.contains("finished") {
@@ -4508,11 +5439,12 @@ fn build_native_snapshot(
                         evidence: ev
                             .as_ref()
                             .map(native_peek_evidence)
-                            .unwrap_or_else(|| "Inspect receipt".to_string()),
+                            .unwrap_or_else(|| "Open receipt".to_string()),
                         tone: ev
                             .as_ref()
                             .map(|e| e.tone)
                             .unwrap_or(NativeCheckTone::Unclear),
+                        asserted: ev.as_ref().map(|e| e.asserted).unwrap_or(false),
                         ttl_ms: 4200,
                     });
                 }
@@ -4526,7 +5458,7 @@ fn build_native_snapshot(
         return NativeNotchData {
             lamp: NativeLamp::Quiet,
             pulse: false,
-            status_word: "No sessions".to_string(),
+            status_word: "No sessions yet".to_string(),
             ..Default::default()
         };
     }
@@ -4660,6 +5592,7 @@ fn build_native_snapshot(
     let mut check_text = String::new();
     let mut check_tone = NativeCheckTone::None;
     let mut check_stale = false;
+    let mut check_asserted = false;
     let mut files_count = diff_files;
 
     if let Some(r) = applied_receipt {
@@ -4691,6 +5624,7 @@ fn build_native_snapshot(
         if let Some(ev) = native_check_evidence(r) {
             check_tone = ev.tone;
             check_stale = ev.stale;
+            check_asserted = ev.asserted;
             let show_check = !is_active_like || ev.is_fail;
             if show_check {
                 check_text = if ev.stale {
@@ -4840,6 +5774,7 @@ fn build_native_snapshot(
         check_text,
         check_tone,
         check_stale,
+        check_asserted,
         active_file,
         extra_live,
         archived_count: arch_count,
@@ -4899,6 +5834,8 @@ fn spawn_native_poll_thread(pipe_name: String, hwnd: HWND) {
         let mut offline_streak: u64 = 0;
         let mut prev_states: HashMap<String, String> = HashMap::new();
         let mut booted = false;
+        let mut last_snapshot: Option<NativeNotchData> = None;
+        let mut last_receipt: Option<(String, serde_json::Value)> = None;
 
         while !NATIVE_STOP.load(std::sync::atomic::Ordering::SeqCst) {
             if conn.is_none() {
@@ -4909,39 +5846,7 @@ fn spawn_native_poll_thread(pipe_name: String, hwnd: HWND) {
                     }
                     Err(_) => {
                         offline_streak = offline_streak.saturating_add(1);
-                        let off = if let Ok(g) = shared.lock() {
-                            if let Some(prev) = g.as_ref() {
-                                if prev.lamp == NativeLamp::Waiting {
-                                    let mut kept = prev.clone();
-                                    if !kept.status_word.contains("Offline") {
-                                        kept.status_word.push_str(" · Offline");
-                                    }
-                                    kept.pulse = false;
-                                    kept
-                                } else {
-                                    NativeNotchData {
-                                        lamp: NativeLamp::Offline,
-                                        pulse: false,
-                                        status_word: "Daemon unreachable".to_string(),
-                                        ..Default::default()
-                                    }
-                                }
-                            } else {
-                                NativeNotchData {
-                                    lamp: NativeLamp::Offline,
-                                    pulse: false,
-                                    status_word: "Daemon unreachable".to_string(),
-                                    ..Default::default()
-                                }
-                            }
-                        } else {
-                            NativeNotchData {
-                                lamp: NativeLamp::Offline,
-                                pulse: false,
-                                status_word: "Daemon unreachable".to_string(),
-                                ..Default::default()
-                            }
-                        };
+                        let off = offline_fallback_snapshot(last_snapshot.as_ref());
                         if let Ok(mut g) = shared.lock() {
                             *g = Some(off);
                         }
@@ -4962,7 +5867,7 @@ fn spawn_native_poll_thread(pipe_name: String, hwnd: HWND) {
 
             seq += 1;
             let list_req =
-                format!(r#"{{"id":"n-{seq}","method":"list_sessions","params":{{"limit":20}}}}"#);
+                format!(r#"{{"id":"n-{seq}","method":"list_sessions","params":{{"limit":50}}}}"#);
             let mut ok_list: Option<Vec<serde_json::Value>> = None;
             let mut list_failed = false;
             if let Some(c) = conn.as_mut() {
@@ -4985,12 +5890,7 @@ fn spawn_native_poll_thread(pipe_name: String, hwnd: HWND) {
                 }
             }
             if list_failed {
-                let off = NativeNotchData {
-                    lamp: NativeLamp::Offline,
-                    pulse: false,
-                    status_word: "Daemon unreachable".to_string(),
-                    ..Default::default()
-                };
+                let off = offline_fallback_snapshot(last_snapshot.as_ref());
                 if let Ok(mut g) = shared.lock() {
                     *g = Some(off);
                 }
@@ -5017,16 +5917,49 @@ fn spawn_native_poll_thread(pipe_name: String, hwnd: HWND) {
                 }
 
                 let mut receipt_val: Option<serde_json::Value> = None;
-                if let Some(sid) = &priority_sid {
-                    seq += 1;
-                    let get_req = serde_json::json!({"id": format!("n-{seq}"), "method": "get_receipt", "params": {"session_id": sid}}).to_string();
-                    if let Some(c) = conn.as_mut() {
-                        if let Ok(resp) = pipe_send_line(c, &get_req) {
-                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&resp) {
-                                receipt_val = v.get("result").cloned();
+                match &priority_sid {
+                    None => {
+                        last_receipt = None;
+                    }
+                    Some(sid) => {
+                        if last_receipt
+                            .as_ref()
+                            .map(|(cached_sid, _)| cached_sid.as_str())
+                            != Some(sid.as_str())
+                        {
+                            last_receipt = None;
+                        }
+                        seq += 1;
+                        let get_req = serde_json::json!({
+                            "id": format!("n-{seq}"),
+                            "method": "get_receipt",
+                            "params": {"session_id": sid}
+                        })
+                        .to_string();
+                        if let Some(c) = conn.as_mut() {
+                            match pipe_send_line(c, &get_req) {
+                                Ok(resp) => {
+                                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&resp)
+                                    {
+                                        if let Some(res) = v.get("result") {
+                                            if !res.is_null() {
+                                                receipt_val = Some(res.clone());
+                                                last_receipt = Some((sid.clone(), res.clone()));
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(_) => {
+                                    conn = None;
+                                }
                             }
-                        } else {
-                            conn = None;
+                        }
+                        // Reuse cached receipt for the same session on transient get_receipt failure.
+                        if receipt_val.is_none() {
+                            receipt_val = last_receipt
+                                .as_ref()
+                                .filter(|(cached_sid, _)| cached_sid == sid)
+                                .map(|(_, v)| v.clone());
                         }
                     }
                 }
@@ -5037,6 +5970,9 @@ fn spawn_native_poll_thread(pipe_name: String, hwnd: HWND) {
                     &mut prev_states,
                     &mut booted,
                 );
+                let mut stored = snap.clone();
+                stored.peek = None;
+                last_snapshot = Some(stored);
                 if snap.peek.is_none() && snap.lamp != NativeLamp::Offline {
                     if let Ok(g) = shared.lock() {
                         if let Some(existing) = g.as_ref() {
@@ -5070,9 +6006,10 @@ fn spawn_native_poll_thread(pipe_name: String, hwnd: HWND) {
 
 fn run_native_notch(pipe_name: &str) -> BoxResult<i32> {
     let start_t = Instant::now();
-    unsafe {
-        let _ = SetProcessDpiAwareness(PROCESS_PER_MONITOR_DPI_AWARE);
-    }
+    set_dpi_awareness_v2();
+    REDUCED_MOTION.store(query_reduced_motion(), std::sync::atomic::Ordering::SeqCst);
+    refresh_plugin_state_async();
+
     let solid_forced = std::env::var("AWR_SHELL_NOTCH_SOLID")
         .map(|v| v == "1")
         .unwrap_or(false);
@@ -5085,22 +6022,15 @@ fn run_native_notch(pipe_name: &str) -> BoxResult<i32> {
         ..Default::default()
     };
     let ex_style = WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
-    let init_w = notch_phys_f(220.0 + if solid_forced { 0.0 } else { NOTCH_PAD_X * 2.0 });
-    let init_h = notch_phys_f(
-        NOTCH_H_COLLAPSED
-            + if solid_forced {
-                0.0
-            } else {
-                NOTCH_PAD_TOP + NOTCH_PAD_BOTTOM_COLLAPSED
-            },
-    );
+    let init_w = notch_phys_f(220.0);
+    let init_h = notch_phys_f(NOTCH_H_COLLAPSED);
     let hwnd = unsafe {
         RegisterClassW(&wc);
         CreateWindowExW(
             ex_style,
             class_name,
             w!("Agent Work Receipt"),
-            WS_POPUP,
+            WS_POPUP | WS_CLIPCHILDREN,
             0,
             0,
             init_w,
@@ -5119,6 +6049,39 @@ fn run_native_notch(pipe_name: &str) -> BoxResult<i32> {
     logf!("NOTCH_DPI dpi={dpi} scale={:.2}", dpi as f64 / 96.0);
     let work = notch_work_rect(hwnd);
 
+    let shadow_hwnd = if solid_forced {
+        None
+    } else {
+        let shadow_class = w!("AwrNativeNotchShadow");
+        let swc = WNDCLASSW {
+            lpfnWndProc: Some(shadow_window_proc),
+            lpszClassName: shadow_class,
+            ..Default::default()
+        };
+        unsafe {
+            RegisterClassW(&swc);
+            CreateWindowExW(
+                WS_EX_TOPMOST
+                    | WS_EX_TOOLWINDOW
+                    | WS_EX_NOACTIVATE
+                    | WS_EX_LAYERED
+                    | WS_EX_TRANSPARENT,
+                shadow_class,
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                None,
+                None,
+                None,
+                None,
+            )
+            .ok()
+        }
+    };
+
     let renderer = match NativeRenderer::new(hwnd, dpi) {
         Ok(r) => {
             logf!("NATIVE_RENDERER driver={}", r.driver);
@@ -5126,6 +6089,9 @@ fn run_native_notch(pipe_name: &str) -> BoxResult<i32> {
         }
         Err(e) => {
             logerr!("NATIVE_RENDERER_FALLBACK error={e}");
+            if let Some(sh) = shadow_hwnd {
+                let _ = unsafe { DestroyWindow(sh) };
+            }
             SUPPRESS_QUIT_ON_DESTROY.store(true, std::sync::atomic::Ordering::SeqCst);
             let _ = unsafe { DestroyWindow(hwnd) };
             return run_notch_webview(pipe_name);
@@ -5136,7 +6102,7 @@ fn run_native_notch(pipe_name: &str) -> BoxResult<i32> {
         .ok()
         .and_then(|s| s.trim().parse::<u32>().ok())
         .filter(|&v| v >= 200)
-        .unwrap_or(15_000);
+        .unwrap_or(NATIVE_DEFAULT_IDLE_DESTROY_MS);
     let autoexpand = std::env::var("AWR_SHELL_NOTCH_AUTOEXPAND")
         .map(|v| v == "1")
         .unwrap_or(false);
@@ -5153,11 +6119,12 @@ fn run_native_notch(pipe_name: &str) -> BoxResult<i32> {
         init_prefs.first_run_seen = true;
     }
     let init_data = NativeNotchData::default();
-    let init_cw =
-        renderer.measure_collapsed_width(&init_data, native_collapsed_max_w(work, solid_forced));
+    let init_cw = renderer.measure_collapsed_width(&init_data, native_collapsed_max_w(work));
+    let (init_exp_w, init_exp_h) = clamp_viewport_dims(DEFAULT_NOTCH_W as f64, 360.0, work, dpi);
     let mut host = NativeHostState {
         renderer,
         hwnd,
+        shadow_hwnd,
         child_hwnd: None,
         child_w: 0,
         child_h: 0,
@@ -5173,19 +6140,28 @@ fn run_native_notch(pipe_name: &str) -> BoxResult<i32> {
         first_run_peek: false,
         hovered: false,
         mouse_tracked: false,
+        lbutton_down: false,
+        rbutton_down: false,
+        fullscreen_hidden: false,
+        need_topmost: true,
         peek_deadline: None,
         peek_paused_rem_ms: NATIVE_PEEK_TTL_MS,
         spring_w: SpringVal::new(init_cw),
         spring_h: SpringVal::new(NOTCH_H_COLLAPSED),
         spring_r: SpringVal::new(NOTCH_H_COLLAPSED * 0.5),
         collapsed_w: init_cw,
-        expanded_w: DEFAULT_NOTCH_W as f64,
-        expanded_h: 360.0,
+        expanded_w: init_exp_w,
+        expanded_h: init_exp_h,
         last_tick: Instant::now(),
         t0: Instant::now(),
         idle_destroy_ms,
         data: init_data,
         card_bounds_px: RECT::default(),
+        last_rect: None,
+        last_rgn: None,
+        last_shadow_key: None,
+        last_shadow_pos: None,
+        last_window_title: String::new(),
         autoexpand_pending: autoexpand,
         autoexpand_done: false,
         timer_ms: 0,
@@ -5195,15 +6171,9 @@ fn run_native_notch(pipe_name: &str) -> BoxResult<i32> {
     host.spring_h.snap(host.spring_h.target);
     host.spring_r.snap(host.spring_r.target);
 
-    let (px, py, pw, ph, _) = native_snap_size_px(&host, host.spring_w.pos, host.spring_h.pos);
-    unsafe {
-        let topmost = HWND(-1_isize as *mut c_void);
-        let _ = SetWindowPos(hwnd, Some(topmost), px, py, pw, ph, SWP_NOACTIVATE);
-    }
-    native_render_st(&mut host);
-    let com_init = host.com_initialized;
-    let _ = com_init;
+    let (px, py, pw, ph) = native_snap_size_px(work, host.spring_w.pos, host.spring_h.pos);
     NATIVE_HOST.with(|cell| *cell.borrow_mut() = Some(host));
+    native_render();
     if first_run {
         // Persist immediately so the welcome peek happens exactly once even if
         // the window closes before the timer fires. Write failures are ignored.
@@ -5214,7 +6184,22 @@ fn run_native_notch(pipe_name: &str) -> BoxResult<i32> {
     }
 
     unsafe {
+        let _ = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
+        if let Some(sh) = shadow_hwnd {
+            let _ = ShowWindow(sh, SW_SHOWNOACTIVATE);
+        }
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        if let Some(sh) = shadow_hwnd {
+            let _ = SetWindowPos(
+                sh,
+                Some(hwnd),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW,
+            );
+        }
         if first_run {
             let _ = SetTimer(
                 Some(hwnd),
@@ -5225,6 +6210,14 @@ fn run_native_notch(pipe_name: &str) -> BoxResult<i32> {
         }
         if autoexpand {
             let _ = SetTimer(Some(hwnd), NATIVE_AUTOEXPAND_TIMER_ID, 2500, None);
+        }
+        if !test_mode() {
+            let _ = SetTimer(
+                Some(hwnd),
+                NATIVE_FULLSCREEN_TIMER_ID,
+                NATIVE_FULLSCREEN_CHECK_MS,
+                None,
+            );
         }
     }
     logf!(
@@ -5238,7 +6231,6 @@ fn run_native_notch(pipe_name: &str) -> BoxResult<i32> {
     logf!("NOTCH_NATIVE_READY ms={}", start_t.elapsed().as_millis());
 
     spawn_native_poll_thread(pipe_name.to_string(), hwnd);
-    trim_working_set();
 
     let code = message_loop();
 
@@ -5307,9 +6299,8 @@ impl Drop for TempDirGuard {
 }
 
 fn run_notch_webview(pipe_name: &str) -> BoxResult<i32> {
-    unsafe {
-        let _ = SetProcessDpiAwareness(PROCESS_PER_MONITOR_DPI_AWARE);
-    }
+    set_dpi_awareness_v2();
+    REDUCED_MOTION.store(query_reduced_motion(), std::sync::atomic::Ordering::SeqCst);
     let glass_requested = std::env::var("AWR_SHELL_NOTCH_GLASS")
         .map(|v| v == "1")
         .unwrap_or(false);
@@ -5366,8 +6357,36 @@ fn run_notch_webview(pipe_name: &str) -> BoxResult<i32> {
         controller.SetIsVisible(true)?;
     }
     let webview = unsafe { controller.CoreWebView2()? };
+    let override_path = if test_mode() {
+        std::env::var("AWR_SHELL_NOTCH_HTML")
+            .ok()
+            .filter(|p| !p.is_empty())
+    } else {
+        None
+    };
+    let (disk_html, html_source, html_path_note) = match override_path.as_deref() {
+        Some(p) => match std::fs::read_to_string(p) {
+            Ok(s) => (Some(s), "disk", p.to_string()),
+            Err(e) => {
+                logf!("NOTCH_HTML_OVERRIDE_FAILED path={p} error={e}");
+                (None, "embedded", String::new())
+            }
+        },
+        None => (None, "embedded", String::new()),
+    };
+    let html_bytes_len = disk_html
+        .as_ref()
+        .map(|s| s.len())
+        .unwrap_or(NOTCH_HTML.len());
+    logf!("NOTCH_HTML source={html_source} bytes={html_bytes_len} path={html_path_note}");
+
+    let in_memory_html = if disk_html.is_none() {
+        Some(NOTCH_HTML.as_bytes())
+    } else {
+        None
+    };
     configure_webview_settings(&webview)?;
-    install_webview_guards(&webview, &environment)?;
+    install_webview_guards(&webview, &environment, in_memory_html)?;
 
     match controller.cast::<ICoreWebView2Controller2>() {
         Ok(c2) => {
@@ -5407,47 +6426,31 @@ fn run_notch_webview(pipe_name: &str) -> BoxResult<i32> {
         Err(e) => logf!("WEBVIEW_BG_FALLBACK cast_error={e:?}"),
     }
 
-    let override_path = if test_mode() {
-        std::env::var("AWR_SHELL_NOTCH_HTML")
-            .ok()
-            .filter(|p| !p.is_empty())
+    let _dir_guard = if let Some(html) = disk_html {
+        let dir_nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let notch_dir = std::env::temp_dir().join(format!(
+            "awr-notch-shell-{}-{dir_nonce:x}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&notch_dir)?;
+        let guard = TempDirGuard(notch_dir.clone());
+        std::fs::write(notch_dir.join("notch.html"), html.as_bytes())?;
+        let dist_pw = CoTaskMemPWSTR::from(notch_dir.to_string_lossy().as_ref());
+        let webview3: ICoreWebView2_3 = webview.cast()?;
+        unsafe {
+            webview3.SetVirtualHostNameToFolderMapping(
+                w!("awr-notch.local"),
+                *dist_pw.as_ref().as_pcwstr(),
+                COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW,
+            )?;
+        }
+        Some(guard)
     } else {
         None
     };
-    let (html, html_source, html_path_note) = match override_path.as_deref() {
-        Some(p) => match std::fs::read_to_string(p) {
-            Ok(s) => (s, "disk", p.to_string()),
-            Err(e) => {
-                logf!("NOTCH_HTML_OVERRIDE_FAILED path={p} error={e}");
-                (NOTCH_HTML.to_string(), "embedded", String::new())
-            }
-        },
-        None => (NOTCH_HTML.to_string(), "embedded", String::new()),
-    };
-    logf!(
-        "NOTCH_HTML source={html_source} bytes={} path={html_path_note}",
-        html.len()
-    );
-    let dir_nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let notch_dir = std::env::temp_dir().join(format!(
-        "awr-notch-shell-{}-{dir_nonce:x}",
-        std::process::id()
-    ));
-    std::fs::create_dir(&notch_dir)?;
-    let dir_guard = TempDirGuard(notch_dir.clone());
-    std::fs::write(notch_dir.join("notch.html"), html.as_bytes())?;
-    let dist_pw = CoTaskMemPWSTR::from(notch_dir.to_string_lossy().as_ref());
-    let webview3: ICoreWebView2_3 = webview.cast()?;
-    unsafe {
-        webview3.SetVirtualHostNameToFolderMapping(
-            w!("awr-notch.local"),
-            *dist_pw.as_ref().as_pcwstr(),
-            COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW,
-        )?;
-    }
 
     register_bridge(&webview, pipe_name, hwnd)?;
     add_script_on_document_created(&webview, SHIM_JS)?;
@@ -5472,7 +6475,7 @@ fn run_notch_webview(pipe_name: &str) -> BoxResult<i32> {
         let url_pw = CoTaskMemPWSTR::from(nav_url);
         webview.Navigate(*url_pw.as_ref().as_pcwstr())?;
     }
-    let nav_result = wait_nav_bounded(rx);
+    let nav_result = wait_nav_bounded(rx, Some(hwnd));
     unsafe {
         let _ = webview.remove_NavigationCompleted(nav_token);
     }
@@ -5572,7 +6575,7 @@ fn run_notch_webview(pipe_name: &str) -> BoxResult<i32> {
 
     let code = message_loop();
     drop(webview_guard);
-    drop(dir_guard);
+    drop(_dir_guard);
     drop(com_guard);
     cleanup_temp_webview_profile();
     logf!("EXIT_CLEAN code={code}");
@@ -5800,6 +6803,7 @@ fn message_loop() -> i32 {
 type WindowsMessage = windows::Win32::UI::WindowsAndMessaging::MSG;
 
 fn main() {
+    install_panic_hook();
     let console = unsafe { GetConsoleWindow() };
     logf!(
         "SHELL_START pid={} console_hwnd={} log={}",
@@ -5882,16 +6886,13 @@ mod tests {
     fn first_run_peek_copy_stays_honest() {
         let bridge_wait = first_run_peek_copy("connected", true, false);
         assert_eq!(bridge_wait.0, "OpenCode bridge connected");
-        assert_eq!(
-            bridge_wait.1,
-            "Restart OpenCode or start a session · Click to open"
-        );
+        assert_eq!(bridge_wait.1, "Start a session · Click to open");
         assert_eq!(bridge_wait.2, 6500);
 
-        let connect = first_run_peek_copy("missing", true, false);
-        assert_eq!(connect.0, "Agent Work Receipt ready");
-        assert!(connect.1.contains("connect"));
-        assert_eq!(connect.2, 6500);
+        let install = first_run_peek_copy("missing", true, false);
+        assert_eq!(install.0, "Agent Work Receipt ready");
+        assert_eq!(install.1, "Click to install bridge");
+        assert_eq!(install.2, 6500);
 
         for (state, found, spool) in [
             ("connected", true, true),
@@ -5901,8 +6902,7 @@ mod tests {
         ] {
             let (title, detail, ttl) = first_run_peek_copy(state, found, spool);
             assert_eq!(title, "Agent Work Receipt ready");
-            assert!(detail.contains("view"));
-            assert!(!detail.contains("connect"));
+            assert_eq!(detail, "Click to open");
             assert_eq!(ttl, 5500);
         }
 
@@ -5917,5 +6917,141 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn native_is_live_matches_1800s_active_and_waiting_and_45s_idle() {
+        let now_ms = parse_iso_utc_ms("2026-06-15T12:00:00Z").unwrap();
+        let active_20m = serde_json::json!({
+            "lifecycle": "active",
+            "last_observed_at": "2026-06-15T11:40:00Z"
+        });
+        let active_31m = serde_json::json!({
+            "lifecycle": "active",
+            "last_observed_at": "2026-06-15T11:29:00Z"
+        });
+        let waiting_29m = serde_json::json!({
+            "lifecycle": "waiting_reported",
+            "last_observed_at": "2026-06-15T11:31:00Z"
+        });
+        let finished_30s = serde_json::json!({
+            "lifecycle": "finished_reported",
+            "last_observed_at": "2026-06-15T11:59:30Z"
+        });
+        let finished_60s = serde_json::json!({
+            "lifecycle": "finished_reported",
+            "last_observed_at": "2026-06-15T11:59:00Z"
+        });
+        assert!(native_is_live(&active_20m, now_ms));
+        assert!(!native_is_live(&active_31m, now_ms));
+        assert!(native_is_live(&waiting_29m, now_ms));
+        assert!(native_is_live(&finished_30s, now_ms));
+        assert!(!native_is_live(&finished_60s, now_ms));
+    }
+
+    #[test]
+    fn offline_fallback_snapshot_preserves_waiting_state_without_pulse() {
+        let waiting = NativeNotchData {
+            lamp: NativeLamp::Waiting,
+            pulse: true,
+            status_word: "Needs approval".to_string(),
+            peek: Some(NativePeekInfo {
+                session_id: "s1".to_string(),
+                lamp: NativeLamp::Waiting,
+                headline: "Needs approval".to_string(),
+                source: "OpenCode".to_string(),
+                label: "repo".to_string(),
+                evidence: "No check observed".to_string(),
+                tone: NativeCheckTone::None,
+                asserted: false,
+                ttl_ms: 4800,
+            }),
+            ..Default::default()
+        };
+        let kept = offline_fallback_snapshot(Some(&waiting));
+        assert_eq!(kept.lamp, NativeLamp::Waiting);
+        assert!(!kept.pulse);
+        assert!(kept.status_word.contains("Needs approval"));
+        assert!(kept.status_word.contains("Offline"));
+        assert!(kept.peek.is_none());
+
+        let kept_twice = offline_fallback_snapshot(Some(&kept));
+        assert_eq!(
+            kept_twice.status_word.matches("Offline").count(),
+            1,
+            "should not duplicate Offline suffix"
+        );
+
+        let active = NativeNotchData {
+            lamp: NativeLamp::Live,
+            pulse: false,
+            status_word: "Working".to_string(),
+            ..Default::default()
+        };
+        let off = offline_fallback_snapshot(Some(&active));
+        assert_eq!(off.lamp, NativeLamp::Offline);
+        assert_eq!(off.status_word, "Daemon unreachable");
+        assert_eq!(offline_fallback_snapshot(None).lamp, NativeLamp::Offline);
+    }
+
+    #[test]
+    fn clamp_viewport_dims_respects_small_high_dpi_work_area() {
+        // 1920x1080 @ 200% DPI -> 960x540 logical, minus 16 -> 944x524.
+        let work_200 = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        let (w1, h1) = clamp_viewport_dims(680.0, 480.0, work_200, 192);
+        assert!(w1 <= 680.0 && h1 <= 480.0);
+
+        // Tiny logical viewport 600x400 @ 100% -> clamped to 584x384.
+        let work_tiny = RECT {
+            left: 0,
+            top: 0,
+            right: 600,
+            bottom: 400,
+        };
+        let (w2, h2) = clamp_viewport_dims(680.0, 480.0, work_tiny, 96);
+        assert_eq!(w2, 584.0);
+        assert_eq!(h2, 384.0);
+    }
+
+    #[test]
+    fn format_accessible_title_includes_live_summary() {
+        let waiting = NativeNotchData {
+            lamp: NativeLamp::Waiting,
+            status_word: "Needs approval".to_string(),
+            action_target: "edit src/auth.ts".to_string(),
+            elapsed_text: "2:05".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            format_accessible_title(&waiting),
+            "Agent Work Receipt — Needs approval · edit src/auth.ts · 2:05"
+        );
+
+        let empty = NativeNotchData {
+            lamp: NativeLamp::Quiet,
+            status_word: "No sessions yet".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            format_accessible_title(&empty),
+            "Agent Work Receipt — No sessions yet"
+        );
+
+        let arch = NativeNotchData {
+            lamp: NativeLamp::Quiet,
+            status_word: "Quiet".to_string(),
+            quiet_archive_only: true,
+            archived_count: 3,
+            ..Default::default()
+        };
+        assert_eq!(
+            format_accessible_title(&arch),
+            "Agent Work Receipt — Quiet · 3 archived"
+        );
     }
 }

@@ -344,6 +344,7 @@ async function runState(spec) {
       console.log(`SHOT ${spec.name}-hover ${shot("hover")}`);
     }
     if (!spec.skipExpand) {
+      postTo(hwnd, "0x0201");
       postTo(hwnd, "0x0202");
       if (spec.midAnim) {
         await sleep(180);
@@ -411,7 +412,7 @@ function montage(pngFiles, sheetPath, cellW, cellH, cols) {
     $font = New-Object System.Drawing.Font("Arial", 13)
     $brush = [System.Drawing.Brushes]::White
     for ($i = 0; $i -lt $files.Count; $i++) {
-      $col = $i % ${cols}; $row = [int]($i / ${cols})
+      $col = $i % ${cols}; $row = [int][Math]::Floor($i / ${cols})
       $x = $col * ${cellW}; $y = $row * ${cellH}
       $g.DrawString([System.IO.Path]::GetFileName($files[$i]), $font, $brush, $x + 8, $y + 6)
       if (Test-Path $files[$i]) {
