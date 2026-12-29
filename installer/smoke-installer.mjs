@@ -8,8 +8,11 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
+  rmdirSync,
   rmSync,
   statSync,
+  unlinkSync,
+  writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -318,13 +321,20 @@ let exitCode = 0;
 let phase = "preflight-complete";
 let activeInstall = null;
 
+function componentSnapshotOptions(install) {
+  return install.expectedDataFiles ? { expectedDataFiles: install.expectedDataFiles } : {};
+}
+
 function currentOwnership(install) {
   const installStat = lstatSync(install.dir);
   if (!installStat.isDirectory() || installStat.isSymbolicLink()) {
     throw new Error("smoke install directory is absent, replaced, or not a real directory");
   }
   const uninstallerCurrent = fingerprintUninstaller(path.join(install.dir, "uninstall.exe"));
-  const componentCurrent = snapshotInstalledComponents(install.dir);
+  const componentCurrent = snapshotInstalledComponents(
+    install.dir,
+    componentSnapshotOptions(install),
+  );
   const uninstallKey = uninstallKeyOwnership();
   const registrations = Object.fromEntries(
     (uninstallKey.values ?? []).map((entry) => [entry.name, entry.value]),
@@ -448,7 +458,7 @@ function runInstallerMutation(
               kind === "uninstall" &&
               !installedComponentManifestsEqual(
                 install.componentBaseline,
-                snapshotInstalledComponents(install.dir),
+                snapshotInstalledComponents(install.dir, componentSnapshotOptions(install)),
               )
             ) {
               return { ok: false, issues: ["installed components changed before execution"] };
@@ -473,7 +483,10 @@ function runInstallerMutation(
         path.join(activeInstall.dir, "uninstall.exe"),
       );
       activeInstall.uninstallKeyBaseline = uninstallKeyOwnership();
-      activeInstall.componentBaseline = snapshotInstalledComponents(activeInstall.dir);
+      activeInstall.componentBaseline = snapshotInstalledComponents(
+        activeInstall.dir,
+        componentSnapshotOptions(activeInstall),
+      );
     }
     if (kind === "helper" && result.status === 0) {
       const app = appKeyOwnership();
@@ -695,7 +708,49 @@ try {
     registryValue("InstalledOpenCodePlugin", appKey) === "",
   );
 
-  // Re-install so the uninstaller has a recorded plugin path to leave alone.
+  // A manually placed byte-identical plugin with no ownership record must
+  // remain unowned across install and must not be deleted by ordinary remove.
+  mkdirSync(path.dirname(fakePlugin), { recursive: true });
+  writeFileSync(fakePlugin, readFileSync(installedPlugin));
+  const helperManualInstall = runInstallerMutation(
+    "helper",
+    { dir: installDir },
+    "cmd.exe",
+    ["/d", "/c", helperExe, "install"],
+    childEnv({ USERPROFILE: fakeProfile }),
+    { path: null },
+  );
+  check("manual identical plugin install exit 0", helperManualInstall.status === 0);
+  check(
+    "manual identical plugin install reports installed",
+    helperManualInstall.stdout.includes("AWR_OPENCODE_PLUGIN=installed"),
+  );
+  check(
+    "manual identical plugin install leaves ownership unrecorded",
+    registryValue("InstalledOpenCodePlugin", appKey) === "",
+    `recorded=${registryValue("InstalledOpenCodePlugin", appKey)}`,
+  );
+  const helperManualRemove = runInstallerMutation(
+    "helper",
+    { dir: installDir },
+    "cmd.exe",
+    ["/d", "/c", helperExe, "remove"],
+    childEnv({ USERPROFILE: fakeProfile }),
+    { path: null },
+  );
+  check("ordinary remove refuses unowned identical plugin", helperManualRemove.status !== 0);
+  check(
+    "unowned identical plugin bytes survive ordinary remove",
+    existsSync(fakePlugin) && sha256File(fakePlugin) === sha256File(installedPlugin),
+  );
+  check(
+    "unowned identical plugin stays unrecorded after refused remove",
+    registryValue("InstalledOpenCodePlugin", appKey) === "",
+  );
+  unlinkSync(fakePlugin);
+
+  // Run the fresh install twice: ownership must be recorded on the actual copy
+  // and preserved on the identical repeat install, and ordinary remove must work.
   const helperReinstall = runInstallerMutation(
     "helper",
     { dir: installDir },
@@ -706,6 +761,45 @@ try {
   );
   check("helper reinstall exit 0", helperReinstall.status === 0);
   check("helper reinstall restores plugin copy", existsSync(fakePlugin));
+  check(
+    "helper reinstall records plugin path",
+    path.resolve(registryValue("InstalledOpenCodePlugin", appKey)).toLowerCase() ===
+      fakePlugin.toLowerCase(),
+  );
+
+  const helperReinstallRepeat = runInstallerMutation(
+    "helper",
+    { dir: installDir },
+    "cmd.exe",
+    ["/d", "/c", helperExe, "install"],
+    childEnv({ USERPROFILE: fakeProfile }),
+    { path: fakePlugin },
+  );
+  check("helper repeat install exit 0", helperReinstallRepeat.status === 0);
+  check(
+    "helper repeat install reports installed",
+    helperReinstallRepeat.stdout.includes("AWR_OPENCODE_PLUGIN=installed"),
+  );
+  check(
+    "helper repeat install preserves recorded plugin path",
+    path.resolve(registryValue("InstalledOpenCodePlugin", appKey)).toLowerCase() ===
+      fakePlugin.toLowerCase(),
+  );
+
+  const helperReinstallRemove = runInstallerMutation(
+    "helper",
+    { dir: installDir },
+    "cmd.exe",
+    ["/d", "/c", helperExe, "remove"],
+    childEnv({ USERPROFILE: fakeProfile }),
+    { path: null },
+  );
+  check("helper remove after repeat install exit 0", helperReinstallRemove.status === 0);
+  check("helper remove after repeat install deletes plugin copy", !existsSync(fakePlugin));
+  check(
+    "helper remove after repeat install clears recorded path",
+    registryValue("InstalledOpenCodePlugin", appKey) === "",
+  );
 
   const daemonEnv = isolateRuntimeEnv({
     ...process.env,
@@ -896,12 +990,29 @@ try {
     ...args,
   ];
   const runSetupCheck = (args) => runWait("powershell.exe", setupArgs(args), 180000, childEnv());
+  // Seed unrelated sentinel files with the six local-data filenames inside
+  // the custom install directory before install. Uninstall must preserve all
+  // six bytes untouched because setupDir is not %LOCALAPPDATA%\AgentWorkReceipt.
+  const customDirSentinels = [
+    ["journal.sqlite", "custom-dir-sentinel-journal-sqlite"],
+    ["journal.sqlite-wal", "custom-dir-sentinel-journal-wal"],
+    ["journal.sqlite-shm", "custom-dir-sentinel-journal-shm"],
+    ["opencode-spool.jsonl", "custom-dir-sentinel-opencode-spool"],
+    ["opencode-spool.jsonl.1", "custom-dir-sentinel-opencode-spool-1"],
+    ["notch-prefs.json", "custom-dir-sentinel-notch-prefs"],
+  ];
+  const customDirSentinelNames = customDirSentinels.map(([name]) => name);
+  mkdirSync(setupDir, { recursive: true });
+  for (const [name, content] of customDirSentinels) {
+    writeFileSync(path.join(setupDir, name), content);
+  }
   const setupInstall = runInstallerMutation(
     "install",
     {
       dir: setupDir,
       expectDesktop: false,
       expectRun: false,
+      expectedDataFiles: customDirSentinelNames,
       allowedPluginPaths: [
         path.join(setupProfile, ".config", "opencode", "plugins", "awr-bridge.js"),
       ],
@@ -972,6 +1083,40 @@ try {
     "setup.ps1 -Uninstall reports uninstalled",
     setupUninstall.stdout.includes("SETUP_RESULT=uninstalled"),
   );
+  const setupBinariesRemoved = await waitFor(
+    () => !existsSync(path.join(setupDir, "uninstall.exe")) && !existsSync(startMenuDir),
+    15000,
+    "setup uninstall binary and start menu cleanup",
+  );
+  check("setup.ps1 uninstall removed uninstaller and start menu dir", setupBinariesRemoved);
+  for (const rel of [
+    "awr-notch.exe",
+    "awr-daemon.exe",
+    "WebView2Loader.dll",
+    "install-opencode-plugin.cmd",
+    "tools/awr-opencode.ps1",
+    "plugins/opencode/awr-bridge.js",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md",
+    "uninstall.exe",
+  ]) {
+    check(`setup.ps1 -Uninstall removed ${rel}`, !existsSync(path.join(setupDir, rel)));
+  }
+  for (const [name, expectedContent] of customDirSentinels) {
+    const sentinelPath = path.join(setupDir, name);
+    const survived =
+      existsSync(sentinelPath) && readFileSync(sentinelPath, "utf8") === expectedContent;
+    check(`setup.ps1 -Uninstall preserved ${name}`, survived);
+  }
+  if (setupBinariesRemoved) {
+    for (const [name] of customDirSentinels) {
+      const sentinelPath = path.join(setupDir, name);
+      if (existsSync(sentinelPath)) unlinkSync(sentinelPath);
+    }
+    if (existsSync(setupDir) && readdirSync(setupDir).length === 0) {
+      rmdirSync(setupDir);
+    }
+  }
   const setupUninstalled = await waitFor(
     () => !existsSync(setupDir) && !existsSync(startMenuDir),
     15000,

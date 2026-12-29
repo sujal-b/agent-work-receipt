@@ -172,6 +172,14 @@ function asNum(val: unknown): number | undefined {
   return typeof val === "number" && Number.isFinite(val) ? val : undefined;
 }
 
+function asExitCode(meta: Record<string, unknown> | undefined): number | undefined {
+  const exit = meta?.["exit"];
+  if (typeof exit === "number" && Number.isInteger(exit)) return exit;
+  const exitCode = meta?.["exitCode"];
+  if (typeof exitCode === "number" && Number.isInteger(exitCode)) return exitCode;
+  return undefined;
+}
+
 function asRecord(val: unknown): Record<string, unknown> | undefined {
   return val !== null && typeof val === "object" && !Array.isArray(val)
     ? (val as Record<string, unknown>)
@@ -452,7 +460,7 @@ export function mapOpenCodeSseToDomainEvents(
       const input = ctx.callInputs.get(callID);
       const info = buildToolLabelAndDetail(name, input);
       const meta = asRecord(d["metadata"]);
-      const exitCode = asNum(meta?.["exit"]);
+      const exitCode = asExitCode(meta);
       const status =
         exitCode !== undefined && exitCode !== 0 && info.kind === "command" ? "failed" : "ok";
       return [
@@ -486,6 +494,8 @@ export function mapOpenCodeSseToDomainEvents(
       const name = ctx.callNames.get(callID) ?? "tool";
       const input = ctx.callInputs.get(callID);
       const info = buildToolLabelAndDetail(name, input);
+      const meta = asRecord(d["metadata"]);
+      const exitCode = asExitCode(meta);
       const errMsg = asStr(asRecord(d["error"])?.["message"]);
       return [
         {
@@ -506,6 +516,7 @@ export function mapOpenCodeSseToDomainEvents(
           status: "failed",
           ...(info.check !== undefined ? { check: info.check } : {}),
           ...(info.runner !== undefined ? { runner: info.runner } : {}),
+          ...(exitCode !== undefined ? { exitCode } : {}),
         },
       ];
     }
@@ -751,7 +762,7 @@ export function mapRestSnapshotToDomainEvents(params: {
             if (!partID || !name || !state) continue;
             const info = buildToolLabelAndDetail(name, asRecord(state["input"]));
             const meta = asRecord(state["metadata"]);
-            const exitCode = asNum(meta?.["exit"]);
+            const exitCode = asExitCode(meta);
             const rawStatus = asStr(state["status"]) ?? "running";
             const status: "running" | "ok" | "failed" =
               rawStatus === "error" ||

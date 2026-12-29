@@ -272,32 +272,61 @@ export function classifyCheckCommand(
   cmd: string,
 ): { runner: string; checkType: "test" | "lint" | "typecheck" | "build" } | null {
   if (isMaskedShellCommand(cmd)) return null;
-  const lower = cmd.toLowerCase();
-  const patterns: Array<[string, string, "test" | "lint" | "typecheck" | "build"]> = [
-    ["cargo nextest", "cargo nextest", "test"],
-    ["cargo test", "cargo test", "test"],
-    ["vitest", "vitest", "test"],
-    ["playwright", "playwright", "test"],
-    ["pytest", "pytest", "test"],
-    ["jest", "jest", "test"],
-    ["pnpm test", "pnpm test", "test"],
-    ["npm test", "npm test", "test"],
-    ["npm run test", "npm test", "test"],
-    ["yarn test", "yarn test", "test"],
-    ["go test", "go test", "test"],
-    ["bun test", "bun test", "test"],
-    ["tsc ", "tsc", "typecheck"],
-    ["mypy", "mypy", "typecheck"],
-    ["pyright", "pyright", "typecheck"],
-    ["eslint", "eslint", "lint"],
-    ["ruff", "ruff", "lint"],
-    ["biome", "biome", "lint"],
-    ["npm run build", "npm build", "build"],
-    ["cargo build", "cargo build", "build"],
+  if (/[\r\n|&;`]/.test(cmd) || cmd.includes("$(")) return null;
+  const trimmed = cmd.trim();
+  if (!trimmed) return null;
+  const tokens = trimmed.split(/[ \t\f]+/).map((tok) => tok.toLowerCase());
+  const patterns: Array<[readonly string[], string, "test" | "lint" | "typecheck" | "build"]> = [
+    [["cargo", "nextest"], "cargo nextest", "test"],
+    [["cargo", "test"], "cargo test", "test"],
+    [["vitest"], "vitest", "test"],
+    [["playwright"], "playwright", "test"],
+    [["pytest"], "pytest", "test"],
+    [["jest"], "jest", "test"],
+    [["pnpm", "test"], "pnpm test", "test"],
+    [["npm", "test"], "npm test", "test"],
+    [["npm", "run", "test"], "npm test", "test"],
+    [["yarn", "test"], "yarn test", "test"],
+    [["go", "test"], "go test", "test"],
+    [["bun", "test"], "bun test", "test"],
+    [["tsc"], "tsc", "typecheck"],
+    [["mypy"], "mypy", "typecheck"],
+    [["pyright"], "pyright", "typecheck"],
+    [["eslint"], "eslint", "lint"],
+    [["ruff"], "ruff", "lint"],
+    [["biome"], "biome", "lint"],
+    [["npm", "run", "build"], "npm build", "build"],
+    [["cargo", "build"], "cargo build", "build"],
   ];
-  for (const [needle, runner, checkType] of patterns) {
-    if (lower.includes(needle)) {
+  const startsWithTokens = (slice: readonly string[], prefix: readonly string[]): boolean =>
+    slice.length >= prefix.length && prefix.every((tok, idx) => slice[idx] === tok);
+  for (const [prefix, runner, checkType] of patterns) {
+    if (startsWithTokens(tokens, prefix)) {
       return { runner, checkType };
+    }
+  }
+  if (tokens[0] === "npx" && tokens.length >= 2) {
+    const jsTool = tokens[1];
+    switch (jsTool) {
+      case "vitest":
+        return { runner: "vitest", checkType: "test" };
+      case "playwright":
+        return { runner: "playwright", checkType: "test" };
+      case "jest":
+        return { runner: "jest", checkType: "test" };
+      case "tsc":
+        return { runner: "tsc", checkType: "typecheck" };
+      case "eslint":
+        return { runner: "eslint", checkType: "lint" };
+      case "biome":
+        return { runner: "biome", checkType: "lint" };
+      default:
+        return null;
+    }
+  }
+  if ((tokens[0] === "python" || tokens[0] === "python3") && tokens[1] === "-m") {
+    if (tokens[2] === "pytest" || tokens[2] === "unittest") {
+      return { runner: tokens[2], checkType: "test" };
     }
   }
   return null;
@@ -616,27 +645,33 @@ export function reduceOpenCodeEvent(
         } else {
           const prior = checkIdx >= 0 ? nextChecks[checkIdx] : undefined;
           const editSeqAtStart = prior?.editSeqAtStart ?? nextEditSeq;
-          const passed =
-            event.status === "ok" && (event.exitCode === undefined || event.exitCode === 0);
-          const status: OpenCodeCheckExecution["status"] = passed
-            ? nextEditSeq > editSeqAtStart
-              ? "stale"
-              : "passed"
-            : "failed";
-          const finishedCheck: OpenCodeCheckExecution = {
-            id: compositeId,
-            runner: prior?.runner ?? event.runner ?? event.check,
-            checkType: event.check,
-            editSeqAtStart,
-            startedAt: prior?.startedAt ?? event.at,
-            endedAt: event.at,
-            ...(event.exitCode !== undefined ? { exitCode: event.exitCode } : {}),
-            status,
-          };
-          nextChecks =
-            checkIdx >= 0
-              ? nextChecks.map((c, idx) => (idx === checkIdx ? finishedCheck : c))
-              : [...nextChecks, finishedCheck];
+          const exitCode = event.exitCode;
+          if (typeof exitCode !== "number" || !Number.isInteger(exitCode)) {
+            if (prior?.status === "running") {
+              nextChecks = nextChecks.filter((_, idx) => idx !== checkIdx);
+            }
+          } else {
+            const passed = event.status === "ok" && exitCode === 0;
+            const status: OpenCodeCheckExecution["status"] = passed
+              ? nextEditSeq > editSeqAtStart
+                ? "stale"
+                : "passed"
+              : "failed";
+            const finishedCheck: OpenCodeCheckExecution = {
+              id: compositeId,
+              runner: prior?.runner ?? event.runner ?? event.check,
+              checkType: event.check,
+              editSeqAtStart,
+              startedAt: prior?.startedAt ?? event.at,
+              endedAt: event.at,
+              exitCode,
+              status,
+            };
+            nextChecks =
+              checkIdx >= 0
+                ? nextChecks.map((c, idx) => (idx === checkIdx ? finishedCheck : c))
+                : [...nextChecks, finishedCheck];
+          }
         }
       }
 

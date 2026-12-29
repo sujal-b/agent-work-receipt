@@ -15,6 +15,9 @@ let flushChain = Promise.resolve()
 const pendingWrites = []
 let pendingBytes = 0
 let flushScheduled = false
+let capacityBarrier = null
+let waitingHooks = 0
+let waitingHookBytes = 0
 
 const MAX_META_ENTRIES = 512
 const MAX_CALL_NAMES = 1024
@@ -680,6 +683,15 @@ const modelLabel = (m, depth = 0) => {
   return null
 }
 
+// A clipped prefix can hide a trailing failure mask. Keep display text in
+// detail and supply only complete command strings to the daemon classifier.
+const completeCommand = (raw, limit) => {
+  if (typeof raw !== "string" || !raw || raw.length > limit) return null
+  const command = redactSecrets(raw)
+  if (command !== raw && /[\r\n|&;`]|\$\(/.test(raw)) return null
+  return command.length <= limit ? command : null
+}
+
 const extractToolDetail = (tool, args) => {
   if (!args || typeof args !== "object") return null
   const primary =
@@ -719,14 +731,14 @@ const spoolPath = () => {
   return join(base, "AgentWorkReceipt", "opencode-spool.jsonl")
 }
 
-const safeJson = (obj) => {
+const safeJson = (obj, sequence = seq) => {
   try {
     return JSON.stringify(obj)
   } catch {
     return JSON.stringify({
       v: 1,
       boot,
-      seq,
+      seq: sequence,
       at: Date.now(),
       type: typeof obj?.type === "string" ? obj.type : "error",
       sessionID: typeof obj?.sessionID === "string" ? obj.sessionID : null,
@@ -885,20 +897,43 @@ const flushPendingWrites = async () => {
   }
 }
 
-const writeLine = (obj, targetPathOverride) => {
+const writeLine = async (obj, targetPathOverride, subscription = false) => {
   try {
     const path = targetPathOverride || spoolPath()
     const directory = dirname(path)
-    seq += 1
-    const payload = redactDeep({ v: 1, boot, seq, at: Date.now(), ...obj })
-    const line = safeJson(payload) + "\n"
+    const payload = redactDeep({ v: 1, boot, seq: seq + 1, at: Date.now(), ...obj })
+    const line = safeJson(payload, seq + 1) + "\n"
     const bytes = Buffer.byteLength(line, "utf8")
-    while (
-      pendingWrites.length > 0 &&
-      (pendingWrites.length >= MAX_PENDING_LINES || pendingBytes + bytes > MAX_PENDING_BYTES)
-    ) {
-      const dropped = pendingWrites.shift()
-      if (dropped) pendingBytes = Math.max(0, pendingBytes - dropped.bytes)
+    if (bytes > MAX_PENDING_BYTES) throw new Error("spool line exceeds byte limit")
+    // The iterator waits on at most one line. Hooks can arrive concurrently,
+    // so bound their waiting records too, without evicting accepted lines.
+    const full = () =>
+      pendingWrites.length >= MAX_PENDING_LINES || pendingBytes + bytes > MAX_PENDING_BYTES
+    const waitingHook = !subscription && (capacityBarrier || full())
+    if (waitingHook) {
+      if (waitingHooks >= MAX_PENDING_LINES || waitingHookBytes + bytes > MAX_PENDING_BYTES) {
+        throw new Error("spool hook backlog full")
+      }
+      waitingHooks++
+      waitingHookBytes += bytes
+    }
+    seq++
+    // Join the same drain in arrival order, even for smaller lines that
+    // could otherwise pass a waiting record. Recheck after each drain.
+    try {
+      while (capacityBarrier || full()) {
+        const barrier = (capacityBarrier ||= flushChain)
+        try {
+          await barrier
+        } finally {
+          if (capacityBarrier === barrier) capacityBarrier = null
+        }
+      }
+    } finally {
+      if (waitingHook) {
+        waitingHooks--
+        waitingHookBytes -= bytes
+      }
     }
     pendingWrites.push({ path, directory, line, bytes })
     pendingBytes += bytes
@@ -906,7 +941,7 @@ const writeLine = (obj, targetPathOverride) => {
       flushScheduled = true
       flushChain = flushChain.then(flushPendingWrites, flushPendingWrites)
     }
-    return flushChain
+    if (!subscription) await flushChain
   } catch (err) {
     spoolBytes = -1
     writeFailures += 1
@@ -954,7 +989,7 @@ const createBridge = (ctx = {}, fixedSpoolPath = spoolPath()) => {
     return m
   }
 
-  const emit = async (type, sid, extra) => {
+  const writeEvent = async (type, sid, extra, subscription = false) => {
     if (typeof sid !== "string" || sid.length === 0 || sid.length > 200) return
     const m = await ensure(sid)
     await writeLine(
@@ -969,6 +1004,7 @@ const createBridge = (ctx = {}, fixedSpoolPath = spoolPath()) => {
         ...(extra || {}),
       },
       fixedSpoolPath,
+      subscription,
     )
   }
 
@@ -977,14 +1013,12 @@ const createBridge = (ctx = {}, fixedSpoolPath = spoolPath()) => {
     if (!sid) return
     const tool = normalizeTool(t.tool)
     const args = normalizeArgs(t.input || t.args || {})
-    await emit("activity", sid, {
+    await writeEvent("activity", sid, {
       via: "tool.before",
       tool,
       callID: t.id || t.callID || null,
       filePath: args.filePath || null,
-      command: args.command
-        ? cut(redactSecrets(safeText(args.command)), 2000)
-        : null,
+      command: completeCommand(args.command, 2000),
       detail: extractToolDetail(tool, args),
       toolTitle: cut(redactSecrets(safeText(args.description || args.filePath || tool)), 160),
     })
@@ -998,20 +1032,21 @@ const createBridge = (ctx = {}, fixedSpoolPath = spoolPath()) => {
     const isError = t.status === "error" || Boolean(t.error)
     const rawError = t.error ? String(t.error?.message || t.error) : ""
     const metadata = t.result?.metadata || t.metadata || {}
-    const rawExit = metadata.exit ?? metadata.exitCode
-    const exit = tool === "bash" ? (rawExit ?? (isError ? 1 : 0)) : (rawExit ?? null)
+    const exit = Number.isInteger(metadata.exit)
+      ? metadata.exit
+      : Number.isInteger(metadata.exitCode)
+        ? metadata.exitCode
+        : null
     const outText = extractText(t.result) || rawError
     const safeOut = redactSecrets(outText)
     const todos = tool === "todowrite" ? sanitizeTodos(args.todos || metadata.todos) : null
-    await emit("tool_after", sid, {
+    await writeEvent("tool_after", sid, {
       tool,
       callID: t.id || t.callID || null,
       status: isError ? "error" : "completed",
       exit,
       filePath: args.filePath || null,
-      command: args.command
-        ? cut(redactSecrets(safeText(args.command)), 2000)
-        : null,
+      command: completeCommand(args.command, 2000),
       detail: extractToolDetail(tool, args),
       toolTitle: cut(redactSecrets(safeText(args.description || args.filePath || tool)), 160),
       output: ends(safeOut, 2000),
@@ -1020,7 +1055,7 @@ const createBridge = (ctx = {}, fixedSpoolPath = spoolPath()) => {
     })
   }
 
-  const handleEvent = async (ev) => {
+  const handleEvent = async (ev, emit = writeEvent) => {
     const type = ev?.type
     const d = ev?.data || ev?.properties || {}
     const sid = d.sessionID || d.info?.id || d.form?.sessionID
@@ -1072,7 +1107,7 @@ const createBridge = (ctx = {}, fixedSpoolPath = spoolPath()) => {
         tool,
         callID: d.id || null,
         filePath: inp.filePath || null,
-        command: tool === "bash" && inp.command ? cut(redactSecrets(safeText(inp.command)), 200) : null,
+        command: tool === "bash" ? completeCommand(inp.command, 200) : null,
         detail: extractToolDetail(tool, inp),
         ...(todos ? { todos } : {}),
       })
@@ -1116,7 +1151,7 @@ const createBridge = (ctx = {}, fixedSpoolPath = spoolPath()) => {
     }
   }
 
-  return { emit, toolBefore, toolAfter, handleEvent }
+  return { emit: writeEvent, toolBefore, toolAfter, handleEvent }
 }
 
 export default {
@@ -1153,12 +1188,13 @@ export default {
         )
         if (sub) {
           registered += 1
+          const enqueue = (type, sid, extra) => bridge.emit(type, sid, extra, true)
           void (async () => {
             try {
               for await (const ev of sub) {
                 if (controller.signal.aborted) break
                 try {
-                  await bridge.handleEvent(ev)
+                  await bridge.handleEvent(ev, enqueue)
                 } catch (err) {
                   logError("event handling failed", err)
                 }

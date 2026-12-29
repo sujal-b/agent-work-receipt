@@ -314,8 +314,8 @@ or just run it from `cmd.exe`.
 `awr-bridge.js.bak-<yyyyMMdd-HHmmss>` before copying the bundled plugin, and
 records the installed path under
 `HKCU\Software\AgentWorkReceipt\InstalledOpenCodePlugin`. If the installed copy
-already matches the bundled one, it just records the path and says it is up to
-date.
+already matches the bundled one, it leaves any ownership record unchanged and
+says it is up to date.
 
 **Status** reports whether the plugin is installed, whether it matches the
 bundled copy, whether OpenCode's config directory/CLI was found, and the spool
@@ -377,11 +377,12 @@ Uninstall safety:
 - Removes the OpenCode plugin copy **only** when the installer/helper recorded
   installing it *and* the file is still byte-identical to the bundled copy.
   Modified copies and backups are kept; remove them yourself if you want.
-- Removes the WebView2 profile, bundled files, shortcuts, startup entry,
-  uninstall entry, and known receipt data files **inside the install
-  directory**. With the default directory this deletes
-  `journal.sqlite*` and `opencode-spool.jsonl`.
-- If you installed to a **custom** directory, uninstall does not touch
+- Removes the WebView2 profile, bundled files, shortcuts, startup entry, and
+  uninstall entry. Known receipt data files (`journal.sqlite*`,
+  `opencode-spool.jsonl*`, and `notch-prefs.json`) are deleted **only** when
+  uninstalling from the default `%LOCALAPPDATA%\AgentWorkReceipt` directory.
+- If you installed to a **custom** directory, uninstall keeps any files with
+  those names inside the custom directory and does not touch
   `%LOCALAPPDATA%\AgentWorkReceipt`; delete that folder yourself if it exists
   and you want the receipt data gone.
 

@@ -245,6 +245,7 @@ pub(crate) struct MultiTailRegistry {
     pub opencode_db_stamps: HashMap<String, (u64, u128, u64, u128)>,
     pub opencode_db_min_ms: i64,
     pub opencode_cold_backfill_done: bool,
+    pub opencode_pending_cold_sids: HashMap<String, HashMap<String, i64>>,
     pub opencode_spool_offset: u64,
     pub opencode_spool_stamp: Option<SpoolFileStamp>,
     pub opencode_spool_started: HashSet<String>,
@@ -268,33 +269,63 @@ pub(crate) fn is_masked_shell_command(cmd: &str) -> bool {
 }
 
 pub(crate) fn extract_test_runner(cmd: &str) -> Option<&'static str> {
-    let lower = cmd.to_ascii_lowercase();
-    let pairs = [
-        ("cargo nextest", "cargo nextest"),
-        ("cargo test", "cargo test"),
-        ("playwright", "playwright"),
-        ("vitest", "vitest"),
-        ("pytest", "pytest"),
-        ("py.test", "pytest"),
-        ("jest", "jest"),
-        ("mocha", "mocha"),
-        ("pnpm test", "pnpm test"),
-        ("bun test", "bun test"),
-        ("npm test", "npm test"),
-        ("npm run test", "npm test"),
-        ("yarn test", "yarn test"),
-        ("go test", "go test"),
-        ("dotnet test", "dotnet test"),
-        ("mvn test", "mvn test"),
-        ("gradle test", "gradle test"),
-        ("rspec", "rspec"),
-        ("phpunit", "phpunit"),
-        ("unittest", "unittest"),
+    if is_masked_shell_command(cmd) {
+        return None;
+    }
+    if cmd.contains(['\n', '\r', '|', '&', ';', '`']) || cmd.contains("$(") {
+        return None;
+    }
+    let tokens: Vec<String> = cmd
+        .trim()
+        .split_ascii_whitespace()
+        .map(str::to_ascii_lowercase)
+        .collect();
+    if tokens.is_empty() {
+        return None;
+    }
+    let refs: Vec<&str> = tokens.iter().map(String::as_str).collect();
+    let pairs: &[(&[&str], &str)] = &[
+        (&["cargo", "nextest"], "cargo nextest"),
+        (&["cargo", "test"], "cargo test"),
+        (&["playwright"], "playwright"),
+        (&["vitest"], "vitest"),
+        (&["pytest"], "pytest"),
+        (&["py.test"], "pytest"),
+        (&["jest"], "jest"),
+        (&["mocha"], "mocha"),
+        (&["pnpm", "test"], "pnpm test"),
+        (&["bun", "test"], "bun test"),
+        (&["npm", "test"], "npm test"),
+        (&["npm", "run", "test"], "npm test"),
+        (&["yarn", "test"], "yarn test"),
+        (&["go", "test"], "go test"),
+        (&["dotnet", "test"], "dotnet test"),
+        (&["mvn", "test"], "mvn test"),
+        (&["gradle", "test"], "gradle test"),
+        (&["rspec"], "rspec"),
+        (&["phpunit"], "phpunit"),
+        (&["unittest"], "unittest"),
     ];
-    for (needle, label) in pairs {
-        if lower.contains(needle) {
+    for (prefix, label) in pairs {
+        if refs.starts_with(prefix) {
             return Some(label);
         }
+    }
+    if refs[0] == "npx" && refs.len() >= 2 {
+        return match refs[1] {
+            "playwright" => Some("playwright"),
+            "vitest" => Some("vitest"),
+            "jest" => Some("jest"),
+            "mocha" => Some("mocha"),
+            _ => None,
+        };
+    }
+    if matches!(refs[0], "python" | "python3") && refs.get(1) == Some(&"-m") {
+        return match refs.get(2).copied() {
+            Some("pytest") => Some("pytest"),
+            Some("unittest") => Some("unittest"),
+            _ => None,
+        };
     }
     None
 }
@@ -638,9 +669,15 @@ fn ingest_opencode_dbs(
         // Cold backfill is only possible on a genuinely untouched journal. It
         // runs at most once per daemon lifetime; `opencode_cold_backfill_done`
         // is only set after at least one DB with a recognizable session schema
-        // was processed, so transient open/query failures retry next poll.
+        // was processed without failed appends. Failed already-selected cold
+        // IDs are preserved per DB so retries continue even after sibling rows
+        // make `is_cold_empty()` false.
+        let active_dbs: HashSet<&str> = dbs.iter().map(String::as_str).collect();
+        reg.opencode_pending_cold_sids
+            .retain(|path, _| active_dbs.contains(path.as_str()));
+        let has_pending_cold = !reg.opencode_pending_cold_sids.is_empty();
         let cold_backfill_allowed = !reg.opencode_cold_backfill_done && journal.is_cold_empty();
-        let cold_backfill_ids = if cold_backfill_allowed {
+        let fresh_cold_backfill_ids = if cold_backfill_allowed && !has_pending_cold {
             collect_cold_backfill_sids(journal, dbs, reg)
         } else {
             HashMap::new()
@@ -648,13 +685,15 @@ fn ingest_opencode_dbs(
         let mut cold_backfilled_sids: HashSet<String> = HashSet::new();
         let mut opened_db_any = false;
         let mut schema_processed_any = false;
+        let mut any_db_append_failed = false;
         let mut sids: HashSet<String> = HashSet::new();
         for db_path in dbs {
             let (dl, dm) = file_stamp(Path::new(db_path));
             let wal_path = format!("{db_path}-wal");
             let (wl, wm) = file_stamp(Path::new(&wal_path));
             let stamp = (dl, dm, wl, wm);
-            if reg.opencode_db_stamps.get(db_path) == Some(&stamp) {
+            let has_db_pending = reg.opencode_pending_cold_sids.contains_key(db_path);
+            if !has_db_pending && reg.opencode_db_stamps.get(db_path) == Some(&stamp) {
                 stats.files_processed += 1;
                 continue;
             }
@@ -677,8 +716,22 @@ fn ingest_opencode_dbs(
                 "PRAGMA busy_timeout=1000; PRAGMA query_only=ON; PRAGMA cache_size=-512; PRAGMA mmap_size=0; PRAGMA temp_store=MEMORY;",
             );
             opened_db_any = true;
+            let cold_backfill_ids = if has_pending_cold {
+                reg.opencode_pending_cold_sids
+                    .get(db_path)
+                    .cloned()
+                    .unwrap_or_default()
+            } else {
+                fresh_cold_backfill_ids.clone()
+            };
+            let mut pending_cold_for_db = reg
+                .opencode_pending_cold_sids
+                .get(db_path)
+                .cloned()
+                .unwrap_or_default();
+            let mut seen_pending_sids: HashSet<String> = HashSet::new();
             let sref = sha256_hex(&format!("opencode:{db_path}"));
-            let v2_processed = reconcile_opencode_v2_sessions(
+            let (v2_processed, v2_append_failed, v2_query_ok) = reconcile_opencode_v2_sessions(
                 journal,
                 &conn,
                 &sref,
@@ -688,15 +741,31 @@ fn ingest_opencode_dbs(
                 &mut sids,
                 &cold_backfill_ids,
                 &mut cold_backfilled_sids,
+                &mut pending_cold_for_db,
+                &mut seen_pending_sids,
             );
             if v2_processed {
                 schema_processed_any = true;
             }
+            if v2_append_failed {
+                any_db_append_failed = true;
+            }
 
             let sess_cols = sqlite_table_columns(&conn, "session");
             if !sess_cols.contains("id") || !sess_cols.contains("time_updated") {
-                prune_hash_map(&mut reg.opencode_db_stamps, 64);
-                reg.opencode_db_stamps.insert(db_path.clone(), stamp);
+                if v2_query_ok {
+                    pending_cold_for_db.retain(|sid, _| seen_pending_sids.contains(sid));
+                }
+                if pending_cold_for_db.is_empty() {
+                    reg.opencode_pending_cold_sids.remove(db_path);
+                } else {
+                    reg.opencode_pending_cold_sids
+                        .insert(db_path.clone(), pending_cold_for_db);
+                }
+                if !v2_append_failed {
+                    prune_hash_map(&mut reg.opencode_db_stamps, 64);
+                    reg.opencode_db_stamps.insert(db_path.clone(), stamp);
+                }
                 continue;
             }
             stats.files_processed += 1;
@@ -779,6 +848,7 @@ fn ingest_opencode_dbs(
                 perm_sql.push_str(" AND LOWER(COALESCE(status, '')) NOT IN ('resolved', 'approved', 'denied', 'replied', 'completed', 'cancelled')");
             }
 
+            let mut legacy_append_failed = false;
             for row in iter.flatten() {
                 let (
                     raw_id,
@@ -795,6 +865,9 @@ fn ingest_opencode_dbs(
                 } else {
                     updated_ts
                 };
+                if pending_cold_for_db.get(&raw_id).copied() == Some(norm_updated) {
+                    seen_pending_sids.insert(raw_id.clone());
+                }
                 let pending_perm = if has_perms {
                     let max_perm_ts: i64 = conn
                         .query_row(&perm_sql, [&raw_id], |r| r.get::<_, i64>(0))
@@ -812,23 +885,29 @@ fn ingest_opencode_dbs(
                     false
                 };
                 let cursor_key = format!("{db_path}::{raw_id}");
+                let has_existing_proj = journal.cached_projection(&raw_id).ok().flatten().is_some();
                 let is_cold_backfill = cold_backfill_ids.get(&raw_id).copied()
                     == Some(norm_updated)
                     && !cold_backfilled_sids.contains(&raw_id)
                     && norm_updated < reg.opencode_db_min_ms
                     && !reg.opencode_spool_started.contains(&raw_id)
-                    && journal.cached_projection(&raw_id).ok().flatten().is_none();
+                    && !has_existing_proj;
                 if norm_updated < reg.opencode_db_min_ms && !is_cold_backfill {
+                    if has_existing_proj || reg.opencode_spool_started.contains(&raw_id) {
+                        pending_cold_for_db.remove(&raw_id);
+                    }
                     insert_cursor(&mut reg.opencode_cursors, cursor_key, norm_updated);
                     continue;
                 }
                 if reg.opencode_spool_started.contains(&raw_id) {
+                    pending_cold_for_db.remove(&raw_id);
                     sync_opencode_db_meta(&conn, &raw_id, &raw_id, false);
                     insert_cursor(&mut reg.opencode_cursors, cursor_key, norm_updated);
                     continue;
                 }
                 let prev_cursor = reg.opencode_cursors.get(&cursor_key).copied().unwrap_or(0);
                 if norm_updated <= prev_cursor {
+                    pending_cold_for_db.remove(&raw_id);
                     continue;
                 }
                 let sid = if raw_id.is_empty() {
@@ -838,22 +917,13 @@ fn ingest_opencode_dbs(
                 };
                 let cutoff = journal.dismissed_cutoff_ms(&sid);
                 if norm_updated <= cutoff {
+                    pending_cold_for_db.remove(&raw_id);
                     insert_cursor(&mut reg.opencode_cursors, cursor_key, norm_updated);
                     continue;
                 }
-                sids.insert(sid.clone());
                 let agent_ver = non_empty_str(&version);
                 let created_iso = epoch_to_iso_ms(created_ts);
                 let updated_iso = epoch_to_iso_ms(updated_ts);
-
-                let display_title =
-                    sanitize_title_candidate(&raw_title).or_else(|| workspace_basename(&dir));
-                if let Some(t) = display_title {
-                    journal.set_session_title(&sid, &t);
-                }
-                if !dir.trim().is_empty() {
-                    journal.set_session_workspace(&sid, &dir);
-                }
 
                 let mut events: Vec<EventEnvelope> = Vec::new();
                 let mut started_map = serde_json::Map::new();
@@ -962,8 +1032,10 @@ fn ingest_opencode_dbs(
                                         } else if tool_name == "bash" && matches!(status, "completed" | "error") {
                                             let meta_exit = st
                                                 .get("metadata")
-                                                .and_then(|m| m.get("exit").or_else(|| m.get("exitCode")))
-                                                .and_then(Value::as_i64);
+                                                .and_then(|m| {
+                                                    m.get("exit").and_then(Value::as_i64)
+                                                        .or_else(|| m.get("exitCode").and_then(Value::as_i64))
+                                                });
                                             if let Some(code) = meta_exit {
                                                 let cmd = st
                                                     .get("input")
@@ -971,33 +1043,31 @@ fn ingest_opencode_dbs(
                                                     .and_then(Value::as_str)
                                                     .unwrap_or("");
                                                 if let Some(runner) = extract_test_runner(cmd) {
-                                                    if !is_masked_shell_command(cmd) {
-                                                let mut out_text = String::new();
-                                                if let Some(ov) = st.get("output") {
-                                                    collect_text_segments(ov, &mut out_text, 32768);
-                                                }
-                                                if let Some(mo) = st.get("metadata").and_then(|m| m.get("output")) {
-                                                    collect_text_segments(mo, &mut out_text, 32768);
-                                                }
-                                                let counts = extract_check_counts(&out_text);
-                                                let has_summary_fail = counts.1.unwrap_or(0) > 0 && counts.0.is_some();
-                                                let res = if code == 0 && status != "error" && !has_summary_fail { "passed" } else { "failed" };
-                                                let chk_payload = build_check_payload(runner, res, Some(code), counts);
-                                                events.push(make_generic_envelope(
-                                                    "opencode",
-                                                    "sqlite",
-                                                    &sref,
-                                                    &sid,
-                                                    agent_ver.clone(),
-                                                    100 + pidx,
-                                                    &format!("oc_chk:{pid}"),
-                                                    &piso,
-                                                    Some(piso.clone()),
-                                                    "A",
-                                                    "check.result_reported",
-                                                    chk_payload,
-                                                ));
+                                                    let mut out_text = String::new();
+                                                    if let Some(ov) = st.get("output") {
+                                                        collect_text_segments(ov, &mut out_text, 32768);
                                                     }
+                                                    if let Some(mo) = st.get("metadata").and_then(|m| m.get("output")) {
+                                                        collect_text_segments(mo, &mut out_text, 32768);
+                                                    }
+                                                    let counts = extract_check_counts(&out_text);
+                                                    let has_summary_fail = counts.1.unwrap_or(0) > 0 && counts.0.is_some();
+                                                    let res = if code == 0 && status != "error" && !has_summary_fail { "passed" } else { "failed" };
+                                                    let chk_payload = build_check_payload(runner, res, Some(code), counts);
+                                                    events.push(make_generic_envelope(
+                                                        "opencode",
+                                                        "sqlite",
+                                                        &sref,
+                                                        &sid,
+                                                        agent_ver.clone(),
+                                                        100 + pidx,
+                                                        &format!("oc_chk:{pid}"),
+                                                        &piso,
+                                                        Some(piso.clone()),
+                                                        "A",
+                                                        "check.result_reported",
+                                                        chk_payload,
+                                                    ));
                                                 }
                                             }
                                         }
@@ -1007,8 +1077,6 @@ fn ingest_opencode_dbs(
                         }
                     }
                 }
-
-                sync_opencode_db_meta(&conn, &raw_id, &sid, is_cold_backfill);
 
                 if !changed_paths.is_empty() {
                     let chg_iso = epoch_to_iso_ms(latest_change_ts.unwrap_or(created_ts));
@@ -1075,21 +1143,58 @@ fn ingest_opencode_dbs(
                     ));
                 }
 
-                stats.events_parsed += events.len();
                 let outcome = journal.append_envelopes(&events);
+                if outcome.storage_failed {
+                    stats.errors += 1;
+                    legacy_append_failed = true;
+                    if is_cold_backfill {
+                        pending_cold_for_db.insert(raw_id.clone(), norm_updated);
+                        seen_pending_sids.insert(raw_id.clone());
+                    }
+                    continue;
+                }
+                stats.events_parsed += events.len();
                 stats.events_inserted += outcome.inserted;
                 stats.events_duplicates += outcome.duplicates;
+                if !outcome.rejected.is_empty() {
+                    stats.errors += outcome.rejected.len();
+                }
+                sids.insert(sid.clone());
+                let display_title =
+                    sanitize_title_candidate(&raw_title).or_else(|| workspace_basename(&dir));
+                if let Some(t) = display_title {
+                    journal.set_session_title(&sid, &t);
+                }
+                if !dir.trim().is_empty() {
+                    journal.set_session_workspace(&sid, &dir);
+                }
+                sync_opencode_db_meta(&conn, &raw_id, &sid, is_cold_backfill);
                 insert_cursor(&mut reg.opencode_cursors, cursor_key, norm_updated);
+                pending_cold_for_db.remove(&raw_id);
                 if is_cold_backfill {
                     cold_backfilled_sids.insert(raw_id.clone());
                 }
             }
-            prune_hash_map(&mut reg.opencode_db_stamps, 64);
-            reg.opencode_db_stamps.insert(db_path.clone(), stamp);
+            if v2_query_ok {
+                pending_cold_for_db.retain(|sid, _| seen_pending_sids.contains(sid));
+            }
+            if pending_cold_for_db.is_empty() {
+                reg.opencode_pending_cold_sids.remove(db_path);
+            } else {
+                reg.opencode_pending_cold_sids
+                    .insert(db_path.clone(), pending_cold_for_db);
+            }
+            if legacy_append_failed {
+                any_db_append_failed = true;
+            }
+            if !v2_append_failed && !legacy_append_failed {
+                prune_hash_map(&mut reg.opencode_db_stamps, 64);
+                reg.opencode_db_stamps.insert(db_path.clone(), stamp);
+            }
         }
-        if cold_backfill_allowed && opened_db_any && schema_processed_any {
+        if cold_backfill_allowed && opened_db_any && schema_processed_any && !any_db_append_failed {
             // Mark done only after at least one DB was opened and had a
-            // recognizable session schema, so transient failures retry.
+            // recognizable session schema with no failed appends.
             reg.opencode_cold_backfill_done = true;
         }
         stats.sessions_seen = sids.len();
@@ -1124,10 +1229,12 @@ fn reconcile_opencode_v2_sessions(
     sids: &mut HashSet<String>,
     cold_backfill_ids: &HashMap<String, i64>,
     cold_backfilled_sids: &mut HashSet<String>,
-) -> bool {
+    pending_cold_for_db: &mut HashMap<String, i64>,
+    seen_pending_sids: &mut HashSet<String>,
+) -> (bool, bool, bool) {
     let v2_cols = sqlite_table_columns(conn, "session_v2");
     if !v2_cols.contains("id") || !v2_cols.contains("time_updated") {
-        return false;
+        return (false, false, true);
     }
     let sel_dir = if v2_cols.contains("directory") {
         "COALESCE(directory, '')"
@@ -1199,7 +1306,7 @@ fn reconcile_opencode_v2_sessions(
         "SELECT id, {sel_dir}, {sel_title}, {sel_ver}, {sel_created}, time_updated, {sel_busy}, {sel_idle}, {sel_outcome}, {sel_archived}, {sel_compacting}, {sel_parent}, {sel_model}, ({sel_tin} + {sel_tout}) FROM session_v2 ORDER BY time_updated DESC LIMIT {OPENCODE_SESSION_LIMIT}"
     );
     let Ok(mut stmt) = conn.prepare(&sql) else {
-        return false;
+        return (false, false, false);
     };
     let rows = stmt.query_map([], |r| {
         Ok((
@@ -1219,8 +1326,11 @@ fn reconcile_opencode_v2_sessions(
             r.get::<_, i64>(13)?,
         ))
     });
-    let Ok(iter) = rows else { return false };
+    let Ok(iter) = rows else {
+        return (false, false, false);
+    };
 
+    let mut append_failed = false;
     for row in iter.flatten() {
         let (
             raw_id,
@@ -1244,6 +1354,9 @@ fn reconcile_opencode_v2_sessions(
         let state_cursor = norm_updated.max(norm_busy).max(norm_idle);
         let cursor_key = format!("{db_path}::v2::{raw_id}");
         let prev_cursor = reg.opencode_cursors.get(&cursor_key).copied().unwrap_or(0);
+        if pending_cold_for_db.get(&raw_id).copied() == Some(norm_updated) {
+            seen_pending_sids.insert(raw_id.clone());
+        }
 
         let proj_opt = journal.cached_projection(&raw_id).ok().flatten();
         let in_spool = reg.opencode_spool_started.contains(&raw_id);
@@ -1257,7 +1370,11 @@ fn reconcile_opencode_v2_sessions(
             insert_cursor(&mut reg.opencode_cursors, cursor_key, norm_updated);
             continue;
         }
+        if in_spool {
+            pending_cold_for_db.remove(&raw_id);
+        }
         if norm_updated <= journal.dismissed_cutoff_ms(&raw_id) {
+            pending_cold_for_db.remove(&raw_id);
             insert_cursor(&mut reg.opencode_cursors, cursor_key, norm_updated);
             continue;
         }
@@ -1363,14 +1480,10 @@ fn reconcile_opencode_v2_sessions(
         }
 
         if state_cursor <= prev_cursor && !(treat_as_idle && is_idle_proj) {
+            if proj_opt.is_some() {
+                pending_cold_for_db.remove(&raw_id);
+            }
             continue;
-        }
-
-        if let Some(t) = sanitize_title_candidate(&raw_title).or_else(|| workspace_basename(&dir)) {
-            journal.set_session_title(&raw_id, &t);
-        }
-        if !dir.trim().is_empty() {
-            journal.set_session_workspace(&raw_id, &dir);
         }
 
         let mut events: Vec<EventEnvelope> = Vec::new();
@@ -1465,17 +1578,36 @@ fn reconcile_opencode_v2_sessions(
         }
 
         if !events.is_empty() {
-            stats.events_parsed += events.len();
             let outcome = journal.append_envelopes(&events);
+            if outcome.storage_failed {
+                stats.errors += 1;
+                append_failed = true;
+                if is_cold_backfill {
+                    pending_cold_for_db.insert(raw_id.clone(), norm_updated);
+                    seen_pending_sids.insert(raw_id.clone());
+                }
+                continue;
+            }
+            stats.events_parsed += events.len();
             stats.events_inserted += outcome.inserted;
             stats.events_duplicates += outcome.duplicates;
+            if !outcome.rejected.is_empty() {
+                stats.errors += outcome.rejected.len();
+            }
+        }
+        if let Some(t) = sanitize_title_candidate(&raw_title).or_else(|| workspace_basename(&dir)) {
+            journal.set_session_title(&raw_id, &t);
+        }
+        if !dir.trim().is_empty() {
+            journal.set_session_workspace(&raw_id, &dir);
         }
         insert_cursor(&mut reg.opencode_cursors, cursor_key, state_cursor);
+        pending_cold_for_db.remove(&raw_id);
         if is_cold_backfill {
             cold_backfilled_sids.insert(raw_id.clone());
         }
     }
-    true
+    (true, append_failed, true)
 }
 
 fn insert_cursor(map: &mut HashMap<String, i64>, key: String, value: i64) {
@@ -1545,10 +1677,11 @@ fn git_index_stamp_ms(root: &Path) -> i64 {
     best
 }
 
-fn parse_git_porcelain(raw: &str) -> Vec<String> {
+fn parse_git_porcelain(raw: &str) -> (Vec<String>, bool) {
     let mut paths: Vec<String> = Vec::new();
+    let mut truncated = false;
     for line in raw.lines() {
-        if line.len() < 4 || paths.len() >= MAX_PATHS_PER_CHANGE {
+        if line.len() < 4 {
             continue;
         }
         let mut p = line[3..].trim();
@@ -1558,12 +1691,16 @@ fn parse_git_porcelain(raw: &str) -> Vec<String> {
         p = p.trim_matches('"');
         if let Some(vp) = valid_path_str(p) {
             if !paths.contains(&vp) {
+                if paths.len() >= MAX_PATHS_PER_CHANGE {
+                    truncated = true;
+                    break;
+                }
                 paths.push(vp);
             }
         }
     }
     paths.sort();
-    paths
+    (paths, truncated)
 }
 
 fn max_dirty_mtime_ms(root: &Path, paths: &[String]) -> i64 {
@@ -1727,6 +1864,7 @@ fn build_git_diff_snapshot(
     root: &Path,
     root_str: &str,
     paths: &[String],
+    paths_truncated: bool,
 ) -> Option<GitDiffSnapshot> {
     let branch = match run_git_bounded(root_str, &["rev-parse", "--abbrev-ref", "HEAD"], 1500) {
         Some((0, out)) => {
@@ -1786,7 +1924,6 @@ fn build_git_diff_snapshot(
             untracked_counts.push((ul, ubin));
         }
     }
-    let observed_count = paths.iter().take(MAX_PATHS_PER_CHANGE).count();
     let untracked_observed = paths
         .iter()
         .take(MAX_PATHS_PER_CHANGE)
@@ -1828,7 +1965,7 @@ fn build_git_diff_snapshot(
         }
     }
     attach_bounded_git_patches(root_str, head_ok, &mut files);
-    let truncated = files_changed > files.len() || observed_count > MAX_PATHS_PER_CHANGE;
+    let truncated = paths_truncated || files_changed > files.len();
     Some(GitDiffSnapshot {
         branch,
         added: total_added,
@@ -2018,13 +2155,14 @@ fn filter_git_diff_for_session(
     let added: i64 = files.iter().map(|f| f.added).sum();
     let deleted: i64 = files.iter().map(|f| f.deleted).sum();
     let files_changed = files.len();
+    let truncated = repo_snap.truncated && allowed.iter().any(|norm_p| !seen.contains(norm_p));
     GitDiffSnapshot {
         branch: repo_snap.branch.clone(),
         added,
         deleted,
         files_changed,
         files,
-        truncated: false,
+        truncated,
         computed_at: repo_snap.computed_at.clone(),
     }
 }
@@ -2131,10 +2269,11 @@ fn probe_git_roots(
             delta.failed_roots.push(root_key.clone());
             continue;
         }
-        let paths = parse_git_porcelain(&raw);
+        let (paths, paths_truncated) = parse_git_porcelain(&raw);
         let file_ms = max_dirty_mtime_ms(root, &paths);
         let effective_ms = file_ms.max(stamp_ms);
-        let Some(repo_snap) = build_git_diff_snapshot(root, root_str, &paths) else {
+        let Some(repo_snap) = build_git_diff_snapshot(root, root_str, &paths, paths_truncated)
+        else {
             delta.failed_roots.push(root_key.clone());
             continue;
         };
@@ -2161,47 +2300,18 @@ fn probe_git_roots(
         };
         delta.repo_files.insert(root_key.clone(), cur_files);
 
-        if !delta_paths.is_empty() {
-            let paths_hash = sha256_hex(&format!("{}:{}", effective_ms, delta_paths.join("\n")));
-            let sref = sha256_hex(&format!("workspace_git:{root_str}"));
-            let obs = if effective_ms > 0 {
-                format_iso_ms(effective_ms)
-            } else {
-                now_iso()
-            };
-            for (sid, is_active) in sids {
-                if !*is_active {
-                    continue;
-                }
-                let ev = make_generic_envelope(
-                    "workspace_git",
-                    "git_delta",
-                    &sref,
-                    sid,
-                    None,
-                    0,
-                    &format!("git:{sid}:{paths_hash}"),
-                    &obs,
-                    Some(obs.clone()),
-                    "P",
-                    "workspace.change_observed",
-                    json!({"paths": delta_paths, "change_kind": "modified"}),
-                );
-                delta.inserted += journal.append_envelopes(&[ev]).inserted;
-            }
-        }
-
         let sig_parts: Vec<String> = repo_snap
             .files
             .iter()
             .map(|f| format!("{}:{}:{}:{}", f.path, f.added, f.deleted, f.binary))
             .collect();
         let state_sig = sha256_hex(&format!(
-            "{}:{}:{}:{}:{}",
+            "{}:{}:{}:{}:{}:{}",
             effective_ms,
             repo_snap.branch.as_deref().unwrap_or(""),
             repo_snap.added,
             repo_snap.deleted,
+            repo_snap.truncated,
             sig_parts.join("\n")
         ));
         let prev_sig = state.snapshots.get(&snap_key).map(|x| x.1.clone());
@@ -2209,13 +2319,61 @@ fn probe_git_roots(
             .snapshots
             .insert(snap_key, (effective_ms, state_sig.clone()));
         let changed = prev_sig.as_deref() != Some(state_sig.as_str()) || !delta_paths.is_empty();
-        for (sid, _) in sids {
+
+        let (delta_norm, canon_root): (HashSet<String>, Option<PathBuf>) =
+            if !delta_paths.is_empty() && !sids.is_empty() {
+                let canon = canonicalize_best_effort(root);
+                let norm = delta_paths
+                    .iter()
+                    .map(|p| normalize_path_for_git_match(root, canon.as_deref(), p))
+                    .collect();
+                (norm, canon)
+            } else {
+                (HashSet::new(), None)
+            };
+        let sref = sha256_hex(&format!("workspace_git:{root_str}"));
+        let obs = if effective_ms > 0 {
+            format_iso_ms(effective_ms)
+        } else {
+            now_iso()
+        };
+
+        for (sid, is_active) in sids {
             let session_paths = journal
                 .cached_projection(sid)
                 .ok()
                 .flatten()
                 .map(|p| p.changed_paths)
                 .unwrap_or_default();
+            if *is_active && !delta_norm.is_empty() && !session_paths.is_empty() {
+                let mut matched_paths: Vec<String> = Vec::new();
+                let mut matched_seen: HashSet<String> = HashSet::new();
+                for sp in &session_paths {
+                    let norm = normalize_path_for_git_match(root, canon_root.as_deref(), sp);
+                    if delta_norm.contains(&norm) && matched_seen.insert(norm) {
+                        matched_paths.push(sp.clone());
+                    }
+                }
+                if !matched_paths.is_empty() {
+                    let paths_hash =
+                        sha256_hex(&format!("{}:{}", effective_ms, matched_paths.join("\n")));
+                    let ev = make_generic_envelope(
+                        "workspace_git",
+                        "git_delta",
+                        &sref,
+                        sid,
+                        None,
+                        0,
+                        &format!("git:{sid}:{paths_hash}"),
+                        &obs,
+                        Some(obs.clone()),
+                        "P",
+                        "workspace.change_observed",
+                        json!({"paths": matched_paths, "change_kind": "modified"}),
+                    );
+                    delta.inserted += journal.append_envelopes(&[ev]).inserted;
+                }
+            }
             let sess_sig = sha256_hex(&format!("{}:{}", state_sig, session_paths.join("\n")));
             if changed || state.session_sigs.get(sid).map(String::as_str) != Some(sess_sig.as_str())
             {
@@ -2871,6 +3029,7 @@ fn drain_spool_file<R: Read + Seek>(
     let mut reader = std::io::BufReader::new(file);
     let mut cutoff_cache: HashMap<String, i64> = HashMap::new();
     loop {
+        let line_start = offset;
         let (bytes, consumed) = match read_spool_line_bounded(&mut reader, MAX_SPOOL_LINE_BYTES) {
             Ok(SpoolLineRead::Line(bytes, n)) => (bytes, n),
             Ok(SpoolLineRead::TooLong(n)) => {
@@ -2935,31 +3094,17 @@ fn drain_spool_file<R: Read + Seek>(
             // Deleted/cleared session: never replay spool records at or before the cutoff.
             continue;
         }
-        sids.insert(sid.clone());
         let obs = epoch_to_iso_ms(at_ms);
         let seq_plugin = v.get("seq").and_then(Value::as_u64).unwrap_or(0) as usize;
         let boot = v.get("boot").and_then(Value::as_i64).unwrap_or(0);
-        if kind != "tool_after" {
-            if let Some(t) = v
-                .get("title")
-                .and_then(Value::as_str)
-                .and_then(sanitize_title_candidate)
-            {
-                journal.set_session_title(&sid, &t);
-            }
-        }
         let cwd = v
             .get("cwd")
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
             .map(|s| s.to_string());
-        if let Some(c) = &cwd {
-            journal.set_session_workspace(&sid, c);
-        }
         let mut events: Vec<EventEnvelope> = Vec::new();
-        if !reg.opencode_spool_started.contains(&sid) {
-            prune_hash_set(&mut reg.opencode_spool_started, 2048);
-            reg.opencode_spool_started.insert(sid.clone());
+        let mark_started = !reg.opencode_spool_started.contains(&sid);
+        if mark_started {
             let mut started_map = serde_json::Map::new();
             if let Some(c) = &cwd {
                 started_map.insert(
@@ -2997,112 +3142,6 @@ fn drain_spool_file<R: Read + Seek>(
             ));
         }
         let rec = format!("ocp:{boot}:{kind}:{raw_sid}:{seq_plugin}");
-        if let Ok(mut mmap) = crate::opencode_meta_map().lock() {
-            let entry = mmap.entry(sid.clone()).or_default();
-            entry.last_touched_ms = meta_now_ms();
-            if let Some(m) = v.get("model").and_then(normalize_model_value) {
-                entry.model_label = Some(m);
-            }
-            if let Some(p) = v
-                .get("parentID")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            {
-                entry.parent_session_id = Some(p.to_string());
-            }
-            match kind.as_str() {
-                "prompt" | "activity" => {
-                    entry.waiting_kind = None;
-                    entry.waiting_detail = None;
-                    entry.sub_state = None;
-                    entry.failure_summary = None;
-                    if let Some(tool) = v
-                        .get("tool")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                    {
-                        let detail = resolve_spool_activity_detail(
-                            &v,
-                            tool,
-                            &["filePath", "command", "detail", "target", "toolTitle"],
-                        );
-                        push_opencode_activity(entry, tool.to_string(), detail, "running", &obs);
-                    }
-                }
-                "retrying" => {
-                    entry.sub_state = Some("retrying".to_string());
-                    entry.failure_summary = None;
-                }
-                "compacting" => {
-                    entry.sub_state = Some("compacting".to_string());
-                    entry.failure_summary = None;
-                }
-                "waiting" => {
-                    let wk = sanitize_waiting_kind(
-                        v.get("waitingKind")
-                            .and_then(Value::as_str)
-                            .unwrap_or("permission"),
-                    );
-                    entry.waiting_kind = Some(wk.to_string());
-                    entry.waiting_detail = v
-                        .get("action")
-                        .and_then(Value::as_str)
-                        .and_then(|s| sanitize_opencode_meta_text(s, 180));
-                    entry.sub_state = None;
-                    entry.failure_summary = None;
-                    entry.live_output_tail = None;
-                }
-                "idle" => {
-                    let outcome = v
-                        .get("outcome")
-                        .and_then(Value::as_str)
-                        .unwrap_or("succeeded");
-                    entry.waiting_kind = None;
-                    entry.waiting_detail = None;
-                    entry.failure_summary = None;
-                    entry.current_action_label = None;
-                    entry.current_action_detail = None;
-                    entry.live_output_tail = None;
-                    entry.sub_state = if outcome == "interrupted" {
-                        Some("interrupted".to_string())
-                    } else {
-                        None
-                    };
-                }
-                "failed" => {
-                    entry.waiting_kind = None;
-                    entry.waiting_detail = None;
-                    entry.sub_state = Some("failed".to_string());
-                    entry.failure_summary = v
-                        .get("error")
-                        .and_then(Value::as_str)
-                        .and_then(|s| sanitize_opencode_meta_text(s, 220));
-                }
-                "tool_after" => {
-                    entry.sub_state = None;
-                    entry.failure_summary = None;
-                    let tool = v.get("tool").and_then(Value::as_str).unwrap_or("tool");
-                    let tool: String = tool
-                        .chars()
-                        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
-                        .take(32)
-                        .collect();
-                    let status = v
-                        .get("status")
-                        .and_then(Value::as_str)
-                        .unwrap_or("completed");
-                    let st = if status == "error" { "failed" } else { "ok" };
-                    let detail = resolve_spool_activity_detail(
-                        &v,
-                        &tool,
-                        &["filePath", "command", "detail", "target", "toolTitle"],
-                    );
-                    push_opencode_activity(entry, tool, detail, st, &obs);
-                }
-                _ => {}
-            }
-            prune_opencode_meta(&mut mmap, &sid);
-        }
         match kind.as_str() {
             "created" | "renamed" => {}
             "prompt" | "activity" | "retrying" | "compacting" => {
@@ -3227,31 +3266,28 @@ fn drain_spool_file<R: Read + Seek>(
                     if let Some(code) = v.get("exit").and_then(Value::as_i64) {
                         let command = v.get("command").and_then(Value::as_str).unwrap_or("");
                         if let Some(runner) = extract_test_runner(command) {
-                            if !is_masked_shell_command(command) {
-                                let output = v.get("output").and_then(Value::as_str).unwrap_or("");
-                                let counts = extract_check_counts(output);
-                                let has_summary_fail =
-                                    counts.1.unwrap_or(0) > 0 && counts.0.is_some();
-                                let res = if code == 0 && status != "error" && !has_summary_fail {
-                                    "passed"
-                                } else {
-                                    "failed"
-                                };
-                                events.push(make_generic_envelope(
-                                    "opencode",
-                                    "plugin_spool",
-                                    &sref,
-                                    &sid,
-                                    None,
-                                    seq_plugin,
-                                    &format!("{rec}:chk"),
-                                    &obs,
-                                    Some(obs.clone()),
-                                    "A",
-                                    "check.result_reported",
-                                    build_check_payload(runner, res, Some(code), counts),
-                                ));
-                            }
+                            let output = v.get("output").and_then(Value::as_str).unwrap_or("");
+                            let counts = extract_check_counts(output);
+                            let has_summary_fail = counts.1.unwrap_or(0) > 0 && counts.0.is_some();
+                            let res = if code == 0 && status != "error" && !has_summary_fail {
+                                "passed"
+                            } else {
+                                "failed"
+                            };
+                            events.push(make_generic_envelope(
+                                "opencode",
+                                "plugin_spool",
+                                &sref,
+                                &sid,
+                                None,
+                                seq_plugin,
+                                &format!("{rec}:chk"),
+                                &obs,
+                                Some(obs.clone()),
+                                "A",
+                                "check.result_reported",
+                                build_check_payload(runner, res, Some(code), counts),
+                            ));
                         }
                     }
                 }
@@ -3275,11 +3311,152 @@ fn drain_spool_file<R: Read + Seek>(
             "todo" | "usage" | "text_end" => {}
             _ => {}
         }
+        let outcome = if events.is_empty() {
+            None
+        } else {
+            Some(journal.append_envelopes(&events))
+        };
+        if let Some(outcome) = &outcome {
+            if outcome.storage_failed {
+                stats.errors += 1;
+                reg.opencode_spool_offset = line_start;
+                return true;
+            }
+        }
+        // Commit title/workspace, started flag, and metadata only after the
+        // journal append succeeds, without holding the metadata lock across journal I/O.
+        sids.insert(sid.clone());
+        if kind != "tool_after" {
+            if let Some(t) = v
+                .get("title")
+                .and_then(Value::as_str)
+                .and_then(sanitize_title_candidate)
+            {
+                journal.set_session_title(&sid, &t);
+            }
+        }
+        if let Some(c) = &cwd {
+            journal.set_session_workspace(&sid, c);
+        }
+        if mark_started {
+            prune_hash_set(&mut reg.opencode_spool_started, 2048);
+            reg.opencode_spool_started.insert(sid.clone());
+        }
+        if let Ok(mut mmap) = crate::opencode_meta_map().lock() {
+            let entry = mmap.entry(sid.clone()).or_default();
+            entry.last_touched_ms = meta_now_ms();
+            if let Some(m) = v.get("model").and_then(normalize_model_value) {
+                entry.model_label = Some(m);
+            }
+            if let Some(p) = v
+                .get("parentID")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                entry.parent_session_id = Some(p.to_string());
+            }
+            match kind.as_str() {
+                "prompt" | "activity" => {
+                    entry.waiting_kind = None;
+                    entry.waiting_detail = None;
+                    entry.sub_state = None;
+                    entry.failure_summary = None;
+                    if let Some(tool) = v
+                        .get("tool")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let detail = resolve_spool_activity_detail(
+                            &v,
+                            tool,
+                            &["filePath", "command", "detail", "target", "toolTitle"],
+                        );
+                        push_opencode_activity(entry, tool.to_string(), detail, "running", &obs);
+                    }
+                }
+                "retrying" => {
+                    entry.sub_state = Some("retrying".to_string());
+                    entry.failure_summary = None;
+                }
+                "compacting" => {
+                    entry.sub_state = Some("compacting".to_string());
+                    entry.failure_summary = None;
+                }
+                "waiting" => {
+                    let wk = sanitize_waiting_kind(
+                        v.get("waitingKind")
+                            .and_then(Value::as_str)
+                            .unwrap_or("permission"),
+                    );
+                    entry.waiting_kind = Some(wk.to_string());
+                    entry.waiting_detail = v
+                        .get("action")
+                        .and_then(Value::as_str)
+                        .and_then(|s| sanitize_opencode_meta_text(s, 180));
+                    entry.sub_state = None;
+                    entry.failure_summary = None;
+                    entry.live_output_tail = None;
+                }
+                "idle" => {
+                    let outcome = v
+                        .get("outcome")
+                        .and_then(Value::as_str)
+                        .unwrap_or("succeeded");
+                    entry.waiting_kind = None;
+                    entry.waiting_detail = None;
+                    entry.failure_summary = None;
+                    entry.current_action_label = None;
+                    entry.current_action_detail = None;
+                    entry.live_output_tail = None;
+                    entry.sub_state = if outcome == "interrupted" {
+                        Some("interrupted".to_string())
+                    } else {
+                        None
+                    };
+                }
+                "failed" => {
+                    entry.waiting_kind = None;
+                    entry.waiting_detail = None;
+                    entry.sub_state = Some("failed".to_string());
+                    entry.failure_summary = v
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .and_then(|s| sanitize_opencode_meta_text(s, 220));
+                }
+                "tool_after" => {
+                    entry.sub_state = None;
+                    entry.failure_summary = None;
+                    let tool = v.get("tool").and_then(Value::as_str).unwrap_or("tool");
+                    let tool: String = tool
+                        .chars()
+                        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+                        .take(32)
+                        .collect();
+                    let status = v
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .unwrap_or("completed");
+                    let st = if status == "error" { "failed" } else { "ok" };
+                    let detail = resolve_spool_activity_detail(
+                        &v,
+                        &tool,
+                        &["filePath", "command", "detail", "target", "toolTitle"],
+                    );
+                    push_opencode_activity(entry, tool, detail, st, &obs);
+                }
+                _ => {}
+            }
+            prune_opencode_meta(&mut mmap, &sid);
+        }
         enrich_opencode_meta_from_spool(&sid, &kind, &v, &obs);
-        stats.events_parsed += events.len();
-        let outcome = journal.append_envelopes(&events);
-        stats.events_inserted += outcome.inserted;
-        stats.events_duplicates += outcome.duplicates;
+        if let Some(outcome) = outcome {
+            stats.events_parsed += events.len();
+            stats.events_inserted += outcome.inserted;
+            stats.events_duplicates += outcome.duplicates;
+            if !outcome.rejected.is_empty() {
+                stats.errors += outcome.rejected.len();
+            }
+        }
     }
     reg.opencode_spool_offset = offset;
     false
@@ -3431,7 +3608,7 @@ fn format_opencode_tool_action(
     let tl = tool.trim().to_ascii_lowercase();
     match tl.as_str() {
         "bash" | "shell" => {
-            let cmd = command.or(target).unwrap_or("").trim();
+            let cmd = command.unwrap_or("");
             if let Some(runner) = extract_test_runner(cmd) {
                 let verb = match runner {
                     "eslint" | "ruff" | "biome" => "Linting",
@@ -3441,7 +3618,7 @@ fn format_opencode_tool_action(
                 };
                 return (verb.to_string(), Some(runner.to_string()));
             }
-            let redacted = crate::redact_secrets_str(cmd);
+            let redacted = crate::redact_secrets_str(command.or(target).unwrap_or("").trim());
             let short = if redacted.is_empty() {
                 None
             } else {
@@ -4262,6 +4439,269 @@ mod tests {
         assert_eq!(scoped.files_changed, 2);
         assert_eq!(scoped.added, 5);
         assert_eq!(scoped.deleted, 2);
+    }
+
+    #[test]
+    fn filter_git_diff_propagates_truncation_for_unresolved_path_beyond_probe_limit() {
+        let root = Path::new(r"C:\repo");
+        let repo_snap = GitDiffSnapshot {
+            branch: Some("main".to_string()),
+            added: 7,
+            deleted: 3,
+            files_changed: 200,
+            files: vec![GitDiffFileStat {
+                path: "src/f0.ts".to_string(),
+                added: 7,
+                deleted: 3,
+                binary: false,
+                patch: None,
+            }],
+            truncated: true,
+            computed_at: "2026-12-16T00:00:00Z".to_string(),
+        };
+        let empty = filter_git_diff_for_session(&repo_snap, root, &[]);
+        assert!(
+            !empty.truncated,
+            "empty session must not gain truncation warning"
+        );
+        assert_eq!(empty.files_changed, 0);
+
+        let mut session_paths: Vec<String> =
+            (0..24).map(|i| format!(r"C:\repo\src\f{i}.ts")).collect();
+        session_paths.push(r"C:\repo\src\missing_beyond_24.ts".to_string());
+        let scoped = filter_git_diff_for_session(&repo_snap, root, &session_paths);
+        assert!(
+            scoped.truncated,
+            "nonempty scoped session with unresolved path beyond 24 probes must propagate truncation"
+        );
+        assert_eq!(scoped.files_changed, 1);
+        assert_eq!(scoped.added, 7);
+        assert_eq!(scoped.deleted, 3);
+    }
+
+    #[test]
+    fn parse_git_porcelain_reports_truncation_at_201st_distinct_valid_path() {
+        let mk_porcelain = |count: usize, extra: Option<&str>| {
+            let mut lines: Vec<String> = (0..count).map(|i| format!("?? file_{i:03}.ts")).collect();
+            if let Some(ex) = extra {
+                lines.push(ex.to_string());
+            }
+            lines.join("\n")
+        };
+        let (p199, t199) = parse_git_porcelain(&mk_porcelain(199, None));
+        assert_eq!(p199.len(), 199);
+        assert!(!t199);
+
+        let (p200, t200) = parse_git_porcelain(&mk_porcelain(200, None));
+        assert_eq!(p200.len(), 200);
+        assert!(!t200);
+
+        let (p200_dup, t200_dup) = parse_git_porcelain(&mk_porcelain(200, Some("?? file_000.ts")));
+        assert_eq!(p200_dup.len(), 200);
+        assert!(!t200_dup, "duplicate at boundary must not mark truncated");
+
+        let (p201, t201) = parse_git_porcelain(&mk_porcelain(201, None));
+        assert_eq!(p201.len(), 200);
+        assert!(t201, "201st unique path must mark truncated");
+    }
+
+    #[test]
+    fn corroborate_git_workspaces_scopes_delta_and_freshness_per_session() {
+        let uniq = format!(
+            "awr-git-scope-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let dir = std::env::temp_dir().join(uniq);
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .expect("git must be installed");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        std::fs::write(repo.join("a.ts"), "export const a = 1;\n").unwrap();
+        std::fs::write(repo.join("b.ts"), "export const b = 1;\n").unwrap();
+        std::fs::write(repo.join("shared.ts"), "export const s = 1;\n").unwrap();
+        std::fs::write(repo.join("unrelated.ts"), "export const u = 1;\n").unwrap();
+        run_git(&["init"]);
+        run_git(&["config", "user.email", "test@example.invalid"]);
+        run_git(&["config", "user.name", "Test"]);
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "init"]);
+
+        let journal_path = dir.join("journal.jsonl");
+        let journal = Journal::open(&journal_path.to_string_lossy()).unwrap();
+        let mut reg = MultiTailRegistry::default();
+        let repo_str = repo.to_string_lossy().into_owned();
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let t_start = format_iso_ms(now_ms - 30_000);
+        let t_edit = format_iso_ms(now_ms - 20_000);
+        let t_check = format_iso_ms(now_ms - 10_000);
+        let a_path = repo.join("a.ts").to_string_lossy().into_owned();
+        let b_path = repo.join("b.ts").to_string_lossy().into_owned();
+        let shared_path = repo.join("shared.ts").to_string_lossy().into_owned();
+
+        let seed_session = |sid: &str, edited: Option<&str>, check_id: Option<&str>| {
+            journal.set_session_workspace(sid, &repo_str);
+            let mut evs = vec![make_generic_envelope(
+                "opencode",
+                "plugin_spool",
+                "sref",
+                sid,
+                None,
+                0,
+                &format!("start:{sid}"),
+                &t_start,
+                Some(t_start.clone()),
+                "P",
+                "session.started",
+                json!({}),
+            )];
+            if let Some(fp) = edited {
+                evs.push(make_generic_envelope(
+                    "opencode",
+                    "plugin_spool",
+                    "sref",
+                    sid,
+                    None,
+                    1,
+                    &format!("chg:{sid}:{fp}"),
+                    &t_edit,
+                    Some(t_edit.clone()),
+                    "P",
+                    "workspace.change_observed",
+                    json!({"paths": [fp], "change_kind": "modified"}),
+                ));
+            }
+            if let Some(cid) = check_id {
+                evs.push(make_generic_envelope(
+                    "opencode",
+                    "plugin_spool",
+                    "sref",
+                    sid,
+                    None,
+                    2,
+                    cid,
+                    &t_check,
+                    Some(t_check.clone()),
+                    "A",
+                    "check.result_reported",
+                    build_check_payload("npm test", "passed", Some(0), (Some(1), Some(0), None)),
+                ));
+            }
+            assert_eq!(journal.append_envelopes(&evs).inserted, evs.len());
+        };
+        seed_session("ses_a", Some(&a_path), Some("chk_a1"));
+        seed_session("ses_b", Some(&b_path), Some("chk_b1"));
+        seed_session("ses_empty", None, None);
+
+        // Probe 1 establishes the first-probe baseline.
+        let _ = corroborate_git_workspaces(&journal, &mut reg);
+
+        // Edit b.ts and unrelated.ts on disk, then probe again.
+        std::fs::write(repo.join("b.ts"), "export const b = 2; // session-b-only\n").unwrap();
+        std::fs::write(repo.join("unrelated.ts"), "export const u = 2;\n").unwrap();
+        let _ = corroborate_git_workspaces(&journal, &mut reg);
+
+        let proj_a = journal.cached_projection("ses_a").unwrap().unwrap();
+        let proj_b = journal.cached_projection("ses_b").unwrap().unwrap();
+        let proj_e = journal.cached_projection("ses_empty").unwrap().unwrap();
+        let diff_a = journal.get_session_git_diff("ses_a");
+        let diff_e = journal.get_session_git_diff("ses_empty");
+        let handoff_a = crate::generate_handoff(&proj_a, "Session A", diff_a.as_ref());
+
+        assert_eq!(proj_a.checks[0].freshness, "current");
+        assert_eq!(proj_b.checks[0].freshness, "stale");
+        assert_eq!(proj_a.changed_paths, vec![a_path.clone()]);
+        assert!(!proj_a.changed_paths.iter().any(|p| p.contains("b.ts")));
+        assert!(!proj_a
+            .changed_paths
+            .iter()
+            .any(|p| p.contains("unrelated.ts")));
+        assert!(!handoff_a.contains("b.ts"));
+        assert!(!handoff_a.contains("session-b-only"));
+        assert!(!handoff_a.contains("unrelated.ts"));
+        if let Some(da) = diff_a {
+            assert!(!da.files.iter().any(|f| f.path.contains("b.ts")));
+            assert!(!da.files.iter().any(|f| f.path.contains("unrelated.ts")));
+        }
+        assert!(proj_e.changed_paths.is_empty());
+        assert_eq!(diff_e.map(|d| d.files_changed).unwrap_or(0), 0);
+
+        // Shared observed path: both A and B receive a scoped delta in their own spelling.
+        let t_shared_edit = format_iso_ms(now_ms - 8_000);
+        let t_shared_check = format_iso_ms(now_ms - 5_000);
+        for (sid, cid) in [("ses_a", "chk_a2"), ("ses_b", "chk_b2")] {
+            let evs = vec![
+                make_generic_envelope(
+                    "opencode",
+                    "plugin_spool",
+                    "sref",
+                    sid,
+                    None,
+                    3,
+                    &format!("chg_shared:{sid}"),
+                    &t_shared_edit,
+                    Some(t_shared_edit.clone()),
+                    "P",
+                    "workspace.change_observed",
+                    json!({"paths": [shared_path], "change_kind": "modified"}),
+                ),
+                make_generic_envelope(
+                    "opencode",
+                    "plugin_spool",
+                    "sref",
+                    sid,
+                    None,
+                    4,
+                    cid,
+                    &t_shared_check,
+                    Some(t_shared_check.clone()),
+                    "A",
+                    "check.result_reported",
+                    build_check_payload("npm test", "passed", Some(0), (Some(1), Some(0), None)),
+                ),
+            ];
+            assert_eq!(journal.append_envelopes(&evs).inserted, 2);
+        }
+        let _ = corroborate_git_workspaces(&journal, &mut reg);
+        std::fs::write(repo.join("shared.ts"), "export const s = 2; // shared\n").unwrap();
+        let _ = corroborate_git_workspaces(&journal, &mut reg);
+
+        let proj_a2 = journal.cached_projection("ses_a").unwrap().unwrap();
+        let proj_b2 = journal.cached_projection("ses_b").unwrap().unwrap();
+        assert_eq!(proj_a2.checks.last().unwrap().freshness, "stale");
+        assert_eq!(proj_b2.checks.last().unwrap().freshness, "stale");
+        assert!(proj_a2.changed_paths.contains(&shared_path));
+        assert!(proj_b2.changed_paths.contains(&shared_path));
+        let delta_a: Vec<_> = journal
+            .all_events()
+            .unwrap()
+            .into_iter()
+            .filter(|e| {
+                e.session_id == "ses_a"
+                    && e.source.adapter_id == "workspace_git"
+                    && e.source.source_kind == "git_delta"
+            })
+            .collect();
+        assert_eq!(delta_a.len(), 1, "{delta_a:?}");
+        assert_eq!(delta_a[0].payload["paths"], json!([shared_path]));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -5086,6 +5526,277 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "sqlite")]
+    fn spool_sqlite_storage_failure_retries_first_record_without_duplicates() {
+        let dir = TestDir::spool("fix3a-sqlite-first");
+        let spool_path = dir.join("spool.jsonl");
+        let journal_path = dir.join("journal.sqlite");
+        let journal = Journal::open(&journal_path.to_string_lossy()).unwrap();
+        let mut reg = MultiTailRegistry::default();
+        let sid = "ses_fix3a_first";
+        let waiting = json!({
+            "v": 1,
+            "type": "waiting",
+            "sessionID": sid,
+            "at": 1_760_000_001_000_i64,
+            "seq": 1,
+            "boot": 1,
+            "title": "Fix 3a waiting title",
+            "cwd": "C:\\fake\\fix3a-ws",
+            "waitingKind": "permission",
+            "action": "bash"
+        })
+        .to_string();
+        write_spool_lines(&spool_path, &[waiting]);
+        let full_len = std::fs::metadata(&spool_path).unwrap().len();
+
+        let Journal::Sqlite(ref store) = journal else {
+            panic!("expected sqlite journal");
+        };
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER abort_waiting_fix3a BEFORE INSERT ON events \
+                 WHEN NEW.envelope_json LIKE '%opencode_permission_asked%' \
+                 BEGIN SELECT RAISE(ABORT, 'injected_waiting_failure'); END;",
+            )
+            .unwrap();
+
+        let first = ingest_opencode_spool_at(&spool_path, &journal, &mut reg);
+        assert_eq!(
+            first.errors, 1,
+            "failed write must count one error: {first:?}"
+        );
+        assert_eq!(first.events_inserted, 0, "{first:?}");
+        assert_eq!(
+            reg.opencode_spool_offset, 0,
+            "failed first line must not advance cursor"
+        );
+        assert!(
+            !reg.opencode_spool_started.contains(sid),
+            "opencode_spool_started must wait for successful append"
+        );
+        assert!(
+            journal.all_events().unwrap().is_empty(),
+            "rolled-back batch must leave zero events"
+        );
+        assert!(
+            !crate::opencode_meta_map().lock().unwrap().contains_key(sid),
+            "metadata mutation must wait for successful append"
+        );
+        assert!(
+            !store.cache.lock().unwrap().dirty_sessions.contains(sid),
+            "rolled-back batch must not invalidate cache"
+        );
+
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TRIGGER abort_waiting_fix3a;")
+            .unwrap();
+
+        let second = ingest_opencode_spool_at(&spool_path, &journal, &mut reg);
+        assert_eq!(second.errors, 0, "{second:?}");
+        assert_eq!(second.events_inserted, 3, "{second:?}");
+        assert_eq!(reg.opencode_spool_offset, full_len);
+        assert!(reg.opencode_spool_started.contains(sid));
+        let evs = journal.all_events().unwrap();
+        assert_eq!(evs.len(), 3, "{evs:?}");
+        assert_eq!(
+            evs.iter()
+                .filter(|e| e.event_type == "session.started")
+                .count(),
+            1
+        );
+        assert_eq!(
+            evs.iter()
+                .filter(|e| e.event_type == "source.health_changed")
+                .count(),
+            1
+        );
+        assert_eq!(
+            evs.iter()
+                .filter(|e| e.event_type == "session.waiting_reported")
+                .count(),
+            1
+        );
+
+        let third = ingest_opencode_spool_at(&spool_path, &journal, &mut reg);
+        assert_eq!(third.errors, 0, "{third:?}");
+        assert_eq!(third.events_inserted, 0, "{third:?}");
+        assert_eq!(third.events_duplicates, 0, "{third:?}");
+        assert_eq!(journal.all_events().unwrap().len(), 3);
+        drop(reg);
+        drop(journal);
+    }
+
+    #[test]
+    #[cfg(feature = "sqlite")]
+    fn spool_rotated_tail_storage_failure_stays_ahead_of_fresh_base() {
+        let dir = TestDir::spool("fix3a-rotate-tail");
+        let spool_path = dir.join("spool.jsonl");
+        let journal_path = dir.join("journal.sqlite");
+        let journal = Journal::open(&journal_path.to_string_lossy()).unwrap();
+        let mut reg = MultiTailRegistry::default();
+
+        write_spool_lines(
+            &spool_path,
+            &[spool_line(1, 1_000, "prompt", "ses_fix3a_pre")],
+        );
+        let initial = ingest_opencode_spool_at(&spool_path, &journal, &mut reg);
+        assert_eq!(initial.errors, 0);
+        let old_offset = reg.opencode_spool_offset;
+        assert!(old_offset > 0);
+
+        let tail_line = json!({
+            "v": 1,
+            "type": "waiting",
+            "sessionID": "ses_fix3a_rot_tail",
+            "at": 1_760_000_002_000_i64,
+            "seq": 2,
+            "boot": 1,
+            "waitingKind": "permission",
+            "action": "bash"
+        })
+        .to_string();
+        append_spool_lines(&spool_path, &[tail_line]);
+        std::fs::rename(&spool_path, rotated_spool_path(&spool_path)).unwrap();
+        let new_base = spool_line_padded(3, 1_003, "ses_fix3a_rot_base", 600);
+        write_spool_lines(&spool_path, &[new_base]);
+        let base_len = std::fs::metadata(&spool_path).unwrap().len();
+        assert!(base_len > old_offset);
+
+        let Journal::Sqlite(ref store) = journal else {
+            panic!("expected sqlite journal");
+        };
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER abort_rot_tail_fix3a BEFORE INSERT ON events \
+                 WHEN NEW.envelope_json LIKE '%opencode_permission_asked%' \
+                 BEGIN SELECT RAISE(ABORT, 'injected_tail_failure'); END;",
+            )
+            .unwrap();
+
+        let failed = ingest_opencode_spool_at(&spool_path, &journal, &mut reg);
+        assert_eq!(failed.errors, 1, "{failed:?}");
+        assert_eq!(failed.events_inserted, 0, "{failed:?}");
+        assert_eq!(reg.opencode_spool_offset, old_offset);
+        assert!(!spool_has_session(&journal, "ses_fix3a_rot_tail"));
+        assert!(
+            !spool_has_session(&journal, "ses_fix3a_rot_base"),
+            "fresh base must not be read before failed rotated tail"
+        );
+
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TRIGGER abort_rot_tail_fix3a;")
+            .unwrap();
+
+        let retried = ingest_opencode_spool_at(&spool_path, &journal, &mut reg);
+        assert_eq!(retried.errors, 0, "{retried:?}");
+        assert_eq!(reg.opencode_spool_offset, base_len);
+        let evs = journal.all_events().unwrap();
+        let tail_pos = evs
+            .iter()
+            .position(|e| e.session_id == "ses_fix3a_rot_tail")
+            .expect("tail session must be ingested on retry");
+        let base_pos = evs
+            .iter()
+            .position(|e| e.session_id == "ses_fix3a_rot_base")
+            .expect("base session must be ingested after tail");
+        assert!(tail_pos < base_pos);
+        assert_eq!(
+            evs.iter()
+                .filter(|e| {
+                    e.session_id == "ses_fix3a_rot_tail"
+                        && e.event_type == "session.waiting_reported"
+                })
+                .count(),
+            1
+        );
+        assert_eq!(
+            evs.iter()
+                .filter(|e| {
+                    e.session_id == "ses_fix3a_rot_tail" && e.event_type == "session.started"
+                })
+                .count(),
+            1
+        );
+        assert_eq!(
+            evs.iter()
+                .filter(|e| {
+                    e.session_id == "ses_fix3a_rot_tail" && e.event_type == "source.health_changed"
+                })
+                .count(),
+            1
+        );
+
+        let third = ingest_opencode_spool_at(&spool_path, &journal, &mut reg);
+        assert_eq!(third.errors, 0, "{third:?}");
+        assert_eq!(third.events_inserted, 0, "{third:?}");
+        assert_eq!(journal.all_events().unwrap().len(), evs.len());
+        drop(reg);
+        drop(journal);
+    }
+
+    #[test]
+    fn spool_jsonl_open_failure_retries_without_losing_waiting_event() {
+        let dir = TestDir::spool("fix3a-jsonl-open");
+        let spool_path = dir.join("spool.jsonl");
+        let journal_path = dir.join("journal.jsonl");
+        let journal = Journal::open(&journal_path.to_string_lossy()).unwrap();
+        let mut reg = MultiTailRegistry::default();
+        let sid = "ses_fix3a_jsonl";
+        let waiting = json!({
+            "v": 1,
+            "type": "waiting",
+            "sessionID": sid,
+            "at": 1_760_000_003_000_i64,
+            "seq": 1,
+            "boot": 1,
+            "waitingKind": "permission",
+            "action": "bash"
+        })
+        .to_string();
+        write_spool_lines(&spool_path, &[waiting]);
+        let full_len = std::fs::metadata(&spool_path).unwrap().len();
+
+        // Replace destination file path with a directory so OpenOptions::open fails.
+        std::fs::create_dir(&journal_path).unwrap();
+
+        let failed = ingest_opencode_spool_at(&spool_path, &journal, &mut reg);
+        assert_eq!(failed.errors, 1, "{failed:?}");
+        assert_eq!(failed.events_inserted, 0, "{failed:?}");
+        assert_eq!(reg.opencode_spool_offset, 0);
+        assert!(!reg.opencode_spool_started.contains(sid));
+        assert!(journal.all_events().unwrap().is_empty());
+        assert!(!crate::opencode_meta_map().lock().unwrap().contains_key(sid));
+
+        std::fs::remove_dir(&journal_path).unwrap();
+
+        let retried = ingest_opencode_spool_at(&spool_path, &journal, &mut reg);
+        assert_eq!(retried.errors, 0, "{retried:?}");
+        assert_eq!(retried.events_inserted, 3, "{retried:?}");
+        assert_eq!(reg.opencode_spool_offset, full_len);
+        assert_eq!(journal.all_events().unwrap().len(), 3);
+
+        let third = ingest_opencode_spool_at(&spool_path, &journal, &mut reg);
+        assert_eq!(third.errors, 0, "{third:?}");
+        assert_eq!(third.events_inserted, 0, "{third:?}");
+        assert_eq!(journal.all_events().unwrap().len(), 3);
+        drop(reg);
+        drop(journal);
+    }
+
+    #[test]
     fn spool_ingest_bounds_lines_respects_cutoff_and_recovers_partial_tail() {
         let dir = TestDir::spool("unit");
         let spool_path = dir.join("spool.jsonl");
@@ -5267,6 +5978,78 @@ mod tests {
                 .unwrap();
             }
         }
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn legacy_db_prefers_integer_exit_then_integer_exit_code() {
+        let _meta_guard = crate::lock_opencode_meta_tests();
+        let dir = TestDir::cold("legacy-exit");
+        let db = dir.join("opencode.db");
+        let sid = "ses_legacy_exit";
+        let now = meta_now_ms();
+        seed_cold_opencode_db(&db, "legacy", &[(sid.to_string(), now)]);
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE part (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT);",
+        )
+        .unwrap();
+        for (i, (status, metadata)) in [
+            ("completed", json!({"exit": 3})),
+            ("completed", json!({"exitCode": 2})),
+            ("completed", json!({"exit": 0, "exitCode": 5})),
+            ("completed", json!({"exit": 4, "exitCode": 0})),
+            ("completed", json!({"exit": null, "exitCode": 6})),
+            ("completed", json!({"exit": "0", "exitCode": 7})),
+            ("completed", json!({"exit": 1.5, "exitCode": 0})),
+            ("error", json!({"exitCode": 0})),
+            ("completed", json!({"exit": "0", "exitCode": 1.5})),
+            ("error", json!({})),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let part = json!({"type":"tool", "tool":"bash", "state":{
+                "status":status, "input":{"command":"npm test"}, "metadata":metadata
+            }});
+            conn.execute(
+                "INSERT INTO part VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![format!("part_{i}"), sid, now + i as i64, part.to_string()],
+            )
+            .unwrap();
+        }
+        drop(conn);
+        let journal = Journal::open(&dir.join("journal.sqlite").to_string_lossy()).unwrap();
+        let stats = ingest_opencode_dbs(
+            &journal,
+            &[db.to_string_lossy().into_owned()],
+            &mut MultiTailRegistry::default(),
+        );
+        assert_eq!(stats.errors, 0);
+        let events = journal.all_events().unwrap();
+        let checks: Vec<_> = events
+            .iter()
+            .filter(|e| e.event_type == "check.result_reported")
+            .map(|e| {
+                (
+                    e.payload["exit_code"].as_i64().unwrap(),
+                    e.payload["result"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            checks,
+            [
+                (3, "failed"),
+                (2, "failed"),
+                (0, "passed"),
+                (4, "failed"),
+                (6, "failed"),
+                (7, "failed"),
+                (0, "passed"),
+                (0, "failed")
+            ]
+        );
     }
 
     #[cfg(feature = "sqlite")]
@@ -5501,6 +6284,223 @@ mod tests {
                 backfilled.is_empty(),
                 "{tag}: dismissed history must not resurrect any sessions: {backfilled:?}"
             );
+        }
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn cold_backfill_retries_failed_row_alongside_successful_sibling_both_schemas() {
+        let _meta_guard = crate::lock_opencode_meta_tests();
+        for schema in ["v2", "legacy"] {
+            let dir = TestDir::cold(&format!("retry-sibling-{schema}"));
+            let db_path = dir.join("opencode.db");
+            let db_path_str = db_path.to_string_lossy().into_owned();
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            let prefix = format!("ses_cold_retry_{schema}");
+            let rows = cold_rows(&prefix, now_ms);
+            seed_cold_opencode_db(&db_path, schema, &rows);
+            let failing_sid = format!("{prefix}_2");
+            let ok_sids = [format!("{prefix}_1"), format!("{prefix}_3")];
+
+            let journal = Journal::open(&dir.join("journal.sqlite").to_string_lossy()).unwrap();
+            assert!(journal.is_cold_empty(), "{schema}: journal must start cold");
+            let Journal::Sqlite(ref store) = journal else {
+                panic!("expected sqlite journal");
+            };
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute_batch(&format!(
+                    "CREATE TRIGGER abort_cold_row_{schema} BEFORE INSERT ON events \
+                     WHEN NEW.session_id = '{failing_sid}' \
+                     AND NEW.envelope_json LIKE '%session.finished_reported%' \
+                     BEGIN SELECT RAISE(ABORT, 'injected_cold_row_abort'); END;"
+                ))
+                .unwrap();
+
+            let db_paths = vec![db_path_str.clone()];
+            let mut reg = MultiTailRegistry::default();
+            let first = ingest_opencode_dbs(&journal, &db_paths, &mut reg);
+            assert_eq!(
+                first.errors, 1,
+                "{schema}: failed row must count 1 error: {first:?}"
+            );
+            assert!(
+                !reg.opencode_db_stamps.contains_key(&db_path_str),
+                "{schema}: failed DB append must suppress stamp write"
+            );
+            assert!(
+                !journal.is_cold_empty(),
+                "{schema}: successful siblings make journal non-cold"
+            );
+            let pending = reg
+                .opencode_pending_cold_sids
+                .get(&db_path_str)
+                .expect("failed cold row must stay pending for retry");
+            assert_eq!(pending.len(), 1, "{schema}: {pending:?}");
+            assert!(
+                pending.contains_key(&failing_sid),
+                "{schema}: only {failing_sid} should remain pending"
+            );
+            let fail_cursor_key = if schema == "v2" {
+                format!("{db_path_str}::v2::{failing_sid}")
+            } else {
+                format!("{db_path_str}::{failing_sid}")
+            };
+            assert!(
+                !reg.opencode_cursors.contains_key(&fail_cursor_key),
+                "{schema}: failed row cursor must not advance"
+            );
+            let after_first = journal.all_events().unwrap();
+            for ok in &ok_sids {
+                assert!(
+                    after_first.iter().any(|e| &e.session_id == ok),
+                    "{schema}: sibling {ok} must succeed on poll 1"
+                );
+            }
+            assert!(
+                !after_first.iter().any(|e| e.session_id == failing_sid),
+                "{schema}: failing row {failing_sid} must roll back on poll 1"
+            );
+
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute_batch(&format!("DROP TRIGGER abort_cold_row_{schema};"))
+                .unwrap();
+
+            // Poll 2 with unchanged source DB timestamp must retry only the failed row.
+            let second = ingest_opencode_dbs(&journal, &db_paths, &mut reg);
+            assert_eq!(second.errors, 0, "{schema}: {second:?}");
+            assert!(
+                reg.opencode_db_stamps.contains_key(&db_path_str),
+                "{schema}: successful retry must write DB stamp"
+            );
+            assert!(
+                reg.opencode_pending_cold_sids.is_empty(),
+                "{schema}: pending cold IDs must clear after retry succeeds"
+            );
+            let after_second = journal.all_events().unwrap();
+            for sid in [
+                ok_sids[0].as_str(),
+                failing_sid.as_str(),
+                ok_sids[1].as_str(),
+            ] {
+                assert_eq!(
+                    after_second
+                        .iter()
+                        .filter(|e| e.session_id == sid && e.event_type == "session.started")
+                        .count(),
+                    1,
+                    "{schema}: {sid} must have exactly one session.started"
+                );
+                assert_eq!(
+                    after_second
+                        .iter()
+                        .filter(|e| {
+                            e.session_id == sid && e.event_type == "session.finished_reported"
+                        })
+                        .count(),
+                    1,
+                    "{schema}: {sid} must have exactly one session.finished_reported"
+                );
+            }
+
+            let third = ingest_opencode_dbs(&journal, &db_paths, &mut reg);
+            assert_eq!(third.errors, 0, "{schema}: {third:?}");
+            assert_eq!(third.events_inserted, 0, "{schema}: {third:?}");
+            assert_eq!(journal.all_events().unwrap().len(), after_second.len());
+        }
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn cold_backfill_pending_id_clears_on_dismissal_source_deletion_and_spool_takeover() {
+        let _meta_guard = crate::lock_opencode_meta_tests();
+        for (mode, schema) in [
+            ("dismiss", "v2"),
+            ("source_deleted", "v2"),
+            ("spool_takeover", "legacy"),
+            ("spool_takeover_v2", "v2"),
+        ] {
+            let dir = TestDir::cold(&format!("clear-pending-{mode}"));
+            let db_path = dir.join("opencode.db");
+            let db_path_str = db_path.to_string_lossy().into_owned();
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            let prefix = format!("ses_cold_clr_{mode}");
+            seed_cold_opencode_db(&db_path, schema, &cold_rows(&prefix, now_ms));
+            let failing_sid = format!("{prefix}_2");
+            let journal = Journal::open(&dir.join("journal.sqlite").to_string_lossy()).unwrap();
+            let Journal::Sqlite(ref store) = journal else {
+                panic!("expected sqlite journal");
+            };
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute_batch(&format!(
+                    "CREATE TRIGGER abort_clr_{mode} BEFORE INSERT ON events \
+                     WHEN NEW.session_id = '{failing_sid}' \
+                     AND NEW.envelope_json LIKE '%session.finished_reported%' \
+                     BEGIN SELECT RAISE(ABORT, 'injected_clr_abort'); END;"
+                ))
+                .unwrap();
+
+            let db_paths = vec![db_path_str.clone()];
+            let mut reg = MultiTailRegistry::default();
+            let first = ingest_opencode_dbs(&journal, &db_paths, &mut reg);
+            assert_eq!(first.errors, 1, "{mode}: {first:?}");
+            assert!(
+                reg.opencode_pending_cold_sids
+                    .get(&db_path_str)
+                    .is_some_and(|m| m.contains_key(&failing_sid)),
+                "{mode}: failed row must be pending after poll 1"
+            );
+
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute_batch(&format!("DROP TRIGGER abort_clr_{mode};"))
+                .unwrap();
+
+            let next_dbs = match mode {
+                "dismiss" => {
+                    journal.delete_session(&failing_sid).unwrap();
+                    db_paths.clone()
+                }
+                "source_deleted" => Vec::new(),
+                "spool_takeover" | "spool_takeover_v2" => {
+                    reg.opencode_spool_started.insert(failing_sid.clone());
+                    db_paths.clone()
+                }
+                _ => unreachable!(),
+            };
+
+            let second = ingest_opencode_dbs(&journal, &next_dbs, &mut reg);
+            assert_eq!(second.errors, 0, "{mode}: {second:?}");
+            assert!(
+                reg.opencode_pending_cold_sids.is_empty(),
+                "{mode}: pending ID must clear on {mode}"
+            );
+            if mode != "spool_takeover_v2" {
+                assert!(
+                    !journal
+                        .all_events()
+                        .unwrap()
+                        .iter()
+                        .any(|e| e.session_id == failing_sid),
+                    "{mode}: {failing_sid} must not be emitted from DB after {mode}"
+                );
+            }
         }
     }
 
@@ -6109,6 +7109,65 @@ mod tests {
                 .as_deref(),
             Some("opencode/hy4-flash-free")
         );
+    }
+
+    #[test]
+    fn extract_test_runner_matches_executable_tokens_and_rejects_shell_operators() {
+        for rejected in [
+            "echo npm test",
+            "cat jest.config.js",
+            "npm testing",
+            "npm test ||true",
+            "npm test | tee out",
+            "git status",
+            "npm test && echo ok",
+            "npm test; true",
+            "`npm test`",
+            "$(npm test)",
+            "npm test\necho ok",
+            "npm test\recho ok",
+            "npm test\n",
+            "\rnpm test",
+            "npx npx vitest",
+            "npx cargo test",
+            "",
+            "   ",
+        ] {
+            assert_eq!(
+                extract_test_runner(rejected),
+                None,
+                "must reject command: {rejected:?}"
+            );
+            let (verb, _) = format_opencode_tool_action("bash", Some(rejected), None, None, None);
+            assert_ne!(
+                verb, "Running tests",
+                "activity label must not claim tests are running for {rejected:?}"
+            );
+        }
+
+        let (verb, detail) =
+            format_opencode_tool_action("bash", None, None, Some("npm test"), None);
+        assert_eq!(verb, "Running");
+        assert_eq!(detail.as_deref(), Some("npm test"));
+
+        for (cmd, expected) in [
+            ("npm test", "npm test"),
+            ("npm run test", "npm test"),
+            ("pnpm test", "pnpm test"),
+            ("cargo test --locked", "cargo test"),
+            ("npx vitest run", "vitest"),
+            ("python -m pytest", "pytest"),
+            ("python3 -m unittest", "unittest"),
+            ("  \tnpm\t  test  --watch  ", "npm test"),
+            ("NPM RUN TEST -- --run", "npm test"),
+            ("py.test -q", "pytest"),
+        ] {
+            assert_eq!(
+                extract_test_runner(cmd),
+                Some(expected),
+                "must accept command: {cmd:?}"
+            );
+        }
     }
 
     #[test]

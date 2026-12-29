@@ -539,7 +539,8 @@ const guard = {
 const fs = {
   existsSync: noop, lstatSync: noop, mkdirSync: noop,
   mkdtempSync() { calls.temp++; return "unused"; },
-  readdirSync: noop, readFileSync: noop, realpathSync: noop, rmSync: noop, statSync: noop,
+  readdirSync: noop, readFileSync: noop, realpathSync: noop, rmdirSync: noop, rmSync: noop, statSync: noop,
+  unlinkSync: noop, writeFileSync: noop,
 };
 const child = {
   spawn() { calls.spawn++; }, spawnSync() { calls.spawn++; }, execFileSync() { calls.spawn++; },
@@ -1262,6 +1263,53 @@ void test("runtime WebView2 state does not invalidate the static component manif
       { before: baseline, after: current },
     );
     assert.equal(equal, true);
+  });
+});
+
+void test("expectedDataFiles stays opt-in and verifies exact sentinel files", () => {
+  withTemp((root) => {
+    for (const relative of GUARD_CONSTANTS.REQUIRED_INSTALL_FILES) {
+      const file = path.join(root, ...relative.split("/"));
+      mkdirSync(path.dirname(file), { recursive: true });
+      writeFileSync(file, relative);
+    }
+    const sentinel = path.join(root, "journal.sqlite");
+    writeFileSync(sentinel, "unrelated-db-v1");
+    const rejectedByDefault = runJsResult(`guard.snapshotInstalledComponents(input)`, root);
+    assert.notEqual(rejectedByDefault.status, 0);
+    assert.ok(rejectedByDefault.stderr.includes("UNVERIFIABLE installed static component set"));
+
+    const baseline = runJs<{ entries: Record<string, string> }>(
+      `console.log(JSON.stringify(guard.snapshotInstalledComponents(input, { expectedDataFiles: ["journal.sqlite"] })))`,
+      root,
+    );
+    assert.ok(baseline.entries["journal.sqlite"]?.startsWith("file:"));
+
+    writeFileSync(sentinel, "unrelated-db-v2");
+    const tampered = runJs<{ entries: Record<string, string> }>(
+      `console.log(JSON.stringify(guard.snapshotInstalledComponents(input, { expectedDataFiles: ["journal.sqlite"] })))`,
+      root,
+    );
+    const equalAfterTamper = runJs<boolean>(
+      `console.log(JSON.stringify(guard.installedComponentManifestsEqual(input.before, input.after)))`,
+      { before: baseline, after: tampered },
+    );
+    assert.equal(equalAfterTamper, false);
+
+    const missing = runJsResult(
+      `guard.snapshotInstalledComponents(input, { expectedDataFiles: ["journal.sqlite", "notch-prefs.json"] })`,
+      root,
+    );
+    assert.notEqual(missing.status, 0);
+    assert.ok(missing.stderr.includes("UNVERIFIABLE expected data file missing"));
+
+    writeFileSync(path.join(root, "unexpected.dll"), "extra");
+    const extraRejected = runJsResult(
+      `guard.snapshotInstalledComponents(input, { expectedDataFiles: ["journal.sqlite"] })`,
+      root,
+    );
+    assert.notEqual(extraRejected.status, 0);
+    assert.ok(extraRejected.stderr.includes("UNVERIFIABLE installed static component set"));
   });
 });
 

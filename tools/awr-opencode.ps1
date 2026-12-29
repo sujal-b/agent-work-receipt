@@ -139,7 +139,6 @@ if (-not (Test-Path -LiteralPath $source)) {
 
 if ($Action -eq "install") {
     if ($destHash -and $destHash -eq $sourceHash) {
-        Set-RecordedPath $dest
         Say "OpenCode bridge plugin is already installed and up to date." "Green"
         Say "Restart OpenCode if it was running before the plugin was installed."
         Write-Output "AWR_OPENCODE_PLUGIN=installed"

@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
+import fs from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createConnection, type Socket } from "node:net";
 import { tmpdir } from "node:os";
@@ -49,6 +51,12 @@ interface BridgePluginModule {
       };
     }) => Promise<void | (() => void)>;
   };
+  AwrBridgePlugin: (ctx?: {
+    location?: { directory: string };
+    directory?: string;
+    worktree?: string;
+    session?: unknown;
+  }) => Promise<Record<string, (...args: unknown[]) => Promise<void>>>;
 }
 
 async function loadBridge(): Promise<BridgePluginModule> {
@@ -434,11 +442,12 @@ void test("awr-bridge structured redaction: hyphenated keys, escaping, boundarie
     lines = await readLines();
     const m1Line = lines.find((line) => line["callID"] === "call_m1");
     assert.ok(m1Line, "M1 object-valued tool event must be emitted");
-    assert.equal(typeof m1Line["command"], "string", "command must remain a string");
+    assert.equal(m1Line["command"], null, "object input must not become shell evidence");
+    assert.equal(typeof m1Line["detail"], "string", "display detail must remain a string");
     assert.equal(typeof m1Line["toolTitle"], "string", "toolTitle must remain a string");
-    const m1CommandText = m1Line["command"] as string;
+    const m1CommandText = m1Line["detail"] as string;
     const m1TitleText = m1Line["toolTitle"] as string;
-    assert.ok(m1CommandText.length <= 2000, "command must be capped after redaction");
+    assert.ok(m1CommandText.length <= 200, "command detail must be capped after redaction");
     assert.ok(m1TitleText.length <= 160, "toolTitle must be capped after redaction");
     assert.ok(m1CommandText.includes('"cmd":"curl"'));
     assert.ok(m1CommandText.includes("[REDACTED]"));
@@ -994,7 +1003,86 @@ void test("awr-bridge setup passes an AbortSignal to event.subscribe and returns
   }
 });
 
-void test("awr-bridge 100x burst: 10,000 mixed/orphaned/circular events complete within latency & heap caps", async () => {
+void test("awr-bridge applies line and byte backpressure while append is blocked", async (t) => {
+  const tmp = await mkdtemp(path.join(tmpdir(), "awr-pressure-"));
+  const prev = process.env["AWR_OPENCODE_SPOOL"];
+  const original = fs.appendFile;
+  try {
+    for (const wide of [false, true]) {
+      const spool = path.join(tmp, `${wide}.jsonl`);
+      process.env["AWR_OPENCODE_SPOOL"] = spool;
+      const plugin = await loadBridge();
+      let start!: () => void;
+      const writing = new Promise<void>((resolve) => {
+        start = resolve;
+      });
+      let release!: () => void;
+      const blocked = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let pulled = 0;
+      const total = wide ? 600 : 2200;
+      const title = wide ? "界".repeat(3000) : "short";
+      const writer = t.mock.method(
+        fs,
+        "appendFile",
+        async (...args: Parameters<typeof original>) => {
+          start();
+          await blocked;
+          return original(...args);
+        },
+      );
+      syncBuiltinESMExports();
+      let cleanup: void | (() => void) = undefined;
+      try {
+        cleanup = await plugin.default.setup({
+          event: {
+            subscribe: async function* () {
+              await writing;
+              for (; pulled < total; pulled++) {
+                yield { type: "session.created", data: { sessionID: String(pulled), title } };
+              }
+            },
+          },
+        });
+        const hooks = await plugin.AwrBridgePlugin();
+        const prompt = hooks["chat.message"];
+        assert.ok(prompt);
+        await writing;
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        const paused = pulled;
+        const hook = prompt({ sessionID: "hook" });
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        release();
+        await hook;
+        assert.ok(paused > 1 && paused < total, `paused at ${paused} of ${total}`);
+        assert.ok(
+          wide
+            ? paused <= Math.floor((4 * 1024 * 1024) / Buffer.byteLength(title))
+            : paused === 2048,
+        );
+        const rows = (await readFile(spool, "utf8"))
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line) as { seq: number; sessionID: string });
+        assert.equal(rows.length, total + 2);
+        assert.equal(rows[paused + 2]?.sessionID, "hook");
+        rows.forEach((row, i) => assert.equal(row.seq, i + 1));
+      } finally {
+        cleanup?.();
+        release();
+        writer.mock.restore();
+        syncBuiltinESMExports();
+      }
+    }
+  } finally {
+    if (prev === undefined) delete process.env["AWR_OPENCODE_SPOOL"];
+    else process.env["AWR_OPENCODE_SPOOL"] = prev;
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+void test("awr-bridge 100x burst: 10,000 mixed/orphaned/circular events complete within latency & heap caps", async (t) => {
   const tmp = await mkdtemp(path.join(tmpdir(), "awr-bridge-burst-"));
   const spool = path.join(tmp, "opencode-spool.jsonl");
   const prevEnv = process.env["AWR_OPENCODE_SPOOL"];
@@ -1054,14 +1142,20 @@ void test("awr-bridge 100x burst: 10,000 mixed/orphaned/circular events complete
       },
     });
 
-    // Wait briefly for the async iterator loop to drain
+    // Count only complete records. A read may overlap a multi-line append.
     const deadline = Date.now() + 8000;
+    let checkpoint = 0;
+    let checkpointLines = 0;
     let lines: string[] = [];
     while (Date.now() < deadline) {
       if (existsSync(spool)) {
         const content = await readFile(spool, "utf8");
-        lines = content.trim().split("\n").filter(Boolean);
-        if (lines.length >= 6000) break;
+        lines = content.split("\n").slice(0, -1);
+        if (!checkpoint && lines.length >= 6000 && Date.now() <= deadline) {
+          checkpoint = performance.now() - t0;
+          checkpointLines = lines.length;
+        }
+        if (lines.length >= 6667) break;
       }
       await sleep(40);
     }
@@ -1070,9 +1164,26 @@ void test("awr-bridge 100x burst: 10,000 mixed/orphaned/circular events complete
     const heapDeltaMiB = (process.memoryUsage().heapUsed - heapBefore) / (1024 * 1024);
 
     assert.ok(lines.length >= 6000, `expected >= 6000 spooled lines, got ${lines.length}`);
+    assert.ok(checkpoint, "6000 complete records within 8000ms");
+    assert.equal(lines.length, 6667);
+    t.diagnostic(
+      `checkpoint=${checkpointLines}@${checkpoint.toFixed(1)}ms full=${lines.length}@${elapsedMs.toFixed(1)}ms heap=${heapDeltaMiB.toFixed(2)}MiB`,
+    );
     let sawTask = false;
-    for (const l of lines) {
+    for (const [index, l] of lines.entries()) {
       const parsed = JSON.parse(l) as Record<string, unknown>;
+      assert.equal(parsed["seq"], index + 1);
+      if (!index) {
+        assert.equal(parsed["type"], "boot");
+        continue;
+      }
+      const i = Math.floor((index - 1) / 2) * 3 + (index % 2 ? 1 : 2);
+      assert.equal(parsed["sessionID"], `ses_burst_${i % 1500}`);
+      assert.equal(parsed["type"], i === 500 ? "failed" : "activity");
+      if (index % 2) {
+        assert.equal(parsed["tool"], "task");
+        assert.equal(parsed["callID"], `call_orphan_${i - 1}`);
+      }
       if (parsed["tool"] === "task") sawTask = true;
     }
     assert.equal(sawTask, true, "subagent must normalize to task during burst");
@@ -1158,6 +1269,26 @@ void test(
         output: "1 failed",
       }),
     );
+    // Trap 2b: substring echoes, filenames, prefix lookalikes, and shell operators MUST NOT become checks
+    for (const [idx, fakeCmd] of [
+      "echo npm test",
+      "cat jest.config.js",
+      "npm testing",
+      "npm test ||true",
+      "npm test | tee out",
+    ].entries()) {
+      lines.push(
+        evLine(sidTrap, 40 + idx, "tool_after", {
+          at: t0 + 410 + idx * 10,
+          tool: "bash",
+          callID: `c_fake_${idx}`,
+          status: "completed",
+          exit: 0,
+          command: fakeCmd,
+          output: "3 passed, 0 failed",
+        }),
+      );
+    }
     // Real check passing BEFORE an edit -> must flip to stale!
     lines.push(
       evLine(sidTrap, 5, "tool_after", {
@@ -1643,6 +1774,20 @@ void test("rust daemon V2.2: opencode.db fake-check rejection, 1.8MB git patch t
       metadata: { exit: 0 },
       output: "1 failed",
     });
+    for (const [idx, fakeCmd] of [
+      "echo npm test",
+      "cat jest.config.js",
+      "npm testing",
+      "npm test ||true",
+      "npm test | tee out",
+    ].entries()) {
+      addStandaloneTool(`prt_sa_fake_${idx}`, now - 36_500 + idx * 50, "bash", {
+        status: "completed",
+        input: { command: fakeCmd },
+        metadata: { exit: 0 },
+        output: "3 passed, 0 failed",
+      });
+    }
     addStandaloneTool("prt_sa_vitest", now - 35_000, "bash", {
       status: "completed",
       input: { command: "npx vitest run" },
@@ -1839,6 +1984,311 @@ void test("rust daemon V2.2: opencode.db fake-check rejection, 1.8MB git patch t
     sock.destroy();
   } finally {
     if (daemon) await hardKillProcess(daemon);
+    await rm(tmp, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+void test("awr-bridge and daemon classify only complete shell commands from both loaders", async () => {
+  const tmp = await mkdtemp(path.join(tmpdir(), "awr-command-"));
+  const spool = path.join(tmp, "spool.jsonl");
+  const previous = process.env["AWR_OPENCODE_SPOOL"];
+  process.env["AWR_OPENCODE_SPOOL"] = spool;
+  let daemon: ChildProcess | undefined;
+  let cleanup: void | (() => void) = undefined;
+  try {
+    const plugin = await loadBridge();
+    const v1 = await plugin.AwrBridgePlugin();
+    const hooks: Record<string, (input: Record<string, unknown>) => Promise<void>> = {};
+    const cases = (limit: number) => [
+      { command: "npm test", check: true },
+      { command: "npm test".padEnd(limit), check: true },
+      { command: "npm test".padEnd(limit + 1), omitted: true },
+      { command: "npm test".padEnd(limit - 1) + "|| true", omitted: true },
+      { command: "npm test".padEnd(limit) + "|| true", omitted: true },
+      { command: "npm test --token=FAKE_COMMAND_SECRET".padEnd(limit + 1), omitted: true },
+      { command: "npm test --token=abcd".padEnd(limit), omitted: true },
+      { command: "npm test --token=FAKE_COMMAND_SECRET || true", omitted: true },
+      { command: "npm test || true" },
+      { command: "npm test\n" },
+      { command: "git status" },
+    ];
+    const expected = new Map<string, { check: boolean; called: boolean; command: string | null }>();
+    function* calls(loader: string) {
+      for (const [i, c] of cases(200).entries()) {
+        const id = `ses_${loader}_called_${i}`;
+        expected.set(id, { check: !!c.check, called: true, command: c.omitted ? null : c.command });
+        const data = { sessionID: id, id, name: "bash", input: { cmd: c.command } };
+        yield { type: "session.tool.input.started", data };
+        yield { type: "session.tool.called", data };
+      }
+    }
+    let finish!: () => void;
+    const consumed = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    cleanup = await plugin.default.setup({
+      tool: {
+        hook: (name, fn) => {
+          hooks[name] = fn;
+        },
+      },
+      event: {
+        subscribe: async function* () {
+          await Promise.resolve();
+          yield* calls("v2");
+          finish();
+        },
+      },
+    });
+    await consumed;
+    for (const event of calls("v1")) await v1["event"]!({ event });
+    for (const loader of ["v1", "v2"]) {
+      for (const [i, c] of cases(2000).entries()) {
+        const id = `ses_${loader}_hook_${i}`;
+        expected.set(id, {
+          check: !!c.check,
+          called: false,
+          command: c.omitted ? null : c.command,
+        });
+        const args = { command: c.command };
+        const input = { sessionID: id, tool: "bash", callID: id, args };
+        const result = { metadata: { exit: 0 }, output: "ok" };
+        if (loader === "v1") {
+          await v1["tool.execute.before"]!(input);
+          await v1["tool.execute.after"]!(input, result);
+        } else {
+          await hooks["execute.before"]!(input);
+          await hooks["execute.after"]!({ ...input, result });
+        }
+      }
+    }
+    const raw = await readFile(spool, "utf8");
+    assert.ok(!raw.includes("FAKE_COMMAND_SECRET"));
+    const rows = raw
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+    const pipeName = `awr-command-${process.pid}-${Date.now()}`;
+    daemon = spawn(RELEASE_DAEMON_EXE, [], {
+      env: {
+        ...process.env,
+        HOME: tmp,
+        USERPROFILE: tmp,
+        LOCALAPPDATA: tmp,
+        XDG_DATA_HOME: tmp,
+        OPENCODE_DATA_DIR: tmp,
+        AWR_RUST_JOURNAL: path.join(tmp, "journal.sqlite"),
+        AWR_RUST_JOURNAL_BACKEND: "sqlite",
+        AWR_RUST_PIPE_NAME: pipeName,
+        AWR_RUST_AUTO_DISCOVER: "0",
+        AWR_OPENCODE_SPOOL: spool,
+      },
+      stdio: "ignore",
+    });
+    const sock = await connectPipe(pipeName);
+    const rpc = makeRpc(sock);
+    try {
+      for (const [sid, c] of expected) {
+        const records = rows.filter((row) => row["sessionID"] === sid);
+        assert.equal(records.length, c.called ? 1 : 2, sid);
+        const { resp } = await rpc("get_receipt", { session_id: sid });
+        assert.equal(resp["ok"], true, sid);
+        const receipt = resp["result"] as Record<string, unknown>;
+        assert.equal(receipt["current_action_label"], c.check ? "Running tests" : "Running", sid);
+        const checks = receipt["checks"] as Array<Record<string, unknown>>;
+        assert.equal(checks.length, c.check && !c.called ? 1 : 0, sid);
+        if (checks.length) assert.equal(checks[0]?.["status"], "observed_pass", sid);
+        for (const record of records) {
+          assert.ok(record["command"] === c.command, `invalid command evidence for ${sid}`);
+          const detail = record["detail"];
+          assert.ok(typeof detail === "string" && detail.length <= 200, sid);
+        }
+      }
+    } finally {
+      sock.destroy();
+    }
+  } finally {
+    cleanup?.();
+    if (daemon) await hardKillProcess(daemon);
+    if (previous === undefined) delete process.env["AWR_OPENCODE_SPOOL"];
+    else process.env["AWR_OPENCODE_SPOOL"] = previous;
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+void test("awr-bridge never synthesizes shell exit codes and daemon only records integer exits", async () => {
+  const tmp = await mkdtemp(path.join(tmpdir(), "awr-fix4-exit-"));
+  const prevSpool = process.env["AWR_OPENCODE_SPOOL"];
+  let daemon: ChildProcess | undefined;
+  let cleanup: void | (() => void) = undefined;
+  try {
+    const plugin = await loadBridge();
+    const cases: Array<{
+      key: string;
+      status: string;
+      error?: string;
+      metadata?: Record<string, unknown>;
+      output: string;
+      expectedExit: number | null;
+    }> = [
+      { key: "missing", status: "completed", output: "ok", expectedExit: null },
+      {
+        key: "error_missing",
+        status: "error",
+        error: "command failed",
+        output: "command failed",
+        expectedExit: null,
+      },
+      {
+        key: "string_zero",
+        status: "completed",
+        metadata: { exit: "0" },
+        output: "ok",
+        expectedExit: null,
+      },
+      {
+        key: "explicit_zero",
+        status: "completed",
+        metadata: { exit: 0 },
+        output: "1 passed, 0 failed",
+        expectedExit: 0,
+      },
+      {
+        key: "exitcode_two",
+        status: "completed",
+        metadata: { exitCode: 2 },
+        output: "1 failed",
+        expectedExit: 2,
+      },
+    ];
+
+    const spoolPath = path.join(tmp, "opencode-spool.jsonl");
+    process.env["AWR_OPENCODE_SPOOL"] = spoolPath;
+
+    const hooks: Record<string, (input: Record<string, unknown>) => Promise<void>> = {};
+    cleanup = await plugin.default.setup({
+      location: { directory: tmp },
+      tool: {
+        hook: (name, fn) => {
+          hooks[name] = fn;
+        },
+      },
+      event: {
+        subscribe: () => ({
+          [Symbol.asyncIterator]: () => ({
+            next: () => Promise.resolve({ value: {}, done: true }),
+          }),
+        }),
+      },
+    });
+    const afterV2 = hooks["execute.after"];
+    assert.ok(afterV2);
+
+    const v1 = await plugin.AwrBridgePlugin({ location: { directory: tmp } });
+    const afterV1 = v1["tool.execute.after"];
+    assert.ok(afterV1);
+
+    for (const c of cases) {
+      await afterV2({
+        sessionID: `ses_fix4_v2_${c.key}`,
+        tool: "bash",
+        id: `call_v2_${c.key}`,
+        input: { command: "npm test" },
+        status: c.status,
+        ...(c.error !== undefined ? { error: c.error } : {}),
+        result: {
+          output: c.output,
+          ...(c.metadata !== undefined ? { metadata: c.metadata } : {}),
+        },
+      });
+      await afterV1(
+        {
+          sessionID: `ses_fix4_v1_${c.key}`,
+          tool: "bash",
+          callID: `call_v1_${c.key}`,
+          args: { command: "npm test" },
+        },
+        {
+          output: c.output,
+          ...(c.error !== undefined ? { error: c.error } : {}),
+          ...(c.metadata !== undefined ? { metadata: c.metadata } : {}),
+        },
+      );
+    }
+    await sleep(100);
+
+    const emitted = (await readFile(spoolPath, "utf8"))
+      .split(/\r?\n/)
+      .filter((line) => line.trim().length > 0)
+      .map((line) => JSON.parse(line) as Record<string, unknown>)
+      .filter((row) => row["type"] === "tool_after");
+
+    for (const loader of ["v2", "v1"]) {
+      for (const c of cases) {
+        const sid = `ses_fix4_${loader}_${c.key}`;
+        const rec = emitted.find((row) => row["sessionID"] === sid);
+        assert.ok(rec, `missing tool_after for ${sid}`);
+        assert.equal(rec["exit"], c.expectedExit, `${sid} emitted wrong exit`);
+        assert.equal(rec["status"], c.status === "error" ? "error" : "completed");
+      }
+    }
+
+    assert.ok(existsSync(RELEASE_DAEMON_EXE), `missing ${RELEASE_DAEMON_EXE}`);
+    const pipeName = `awr-fix4-exit-${process.pid}-${Date.now()}`;
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      AWR_RUST_JOURNAL: path.join(tmp, "journal.sqlite"),
+      AWR_RUST_JOURNAL_BACKEND: "sqlite",
+      AWR_RUST_PIPE_NAME: pipeName,
+      AWR_OPENCODE_SPOOL: spoolPath,
+      AWR_RUST_AUTO_DISCOVER: "0",
+      USERPROFILE: tmp,
+      HOME: tmp,
+      LOCALAPPDATA: tmp,
+      XDG_DATA_HOME: tmp,
+      OPENCODE_DATA_DIR: tmp,
+      AWR_RUST_WATCH_MS: "100",
+    };
+    daemon = spawn(RELEASE_DAEMON_EXE, [], { env, stdio: ["ignore", "pipe", "pipe"] });
+    const sock = await connectPipe(pipeName);
+    const rpc = makeRpc(sock);
+
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline) {
+      const list = await rpc("list_sessions", { limit: 30 });
+      const sessions = (list.resp["result"] as Array<Record<string, unknown>>) ?? [];
+      if (sessions.length >= cases.length * 2) break;
+      await sleep(80);
+    }
+
+    for (const loader of ["v2", "v1"]) {
+      for (const c of cases) {
+        const sid = `ses_fix4_${loader}_${c.key}`;
+        const rec = await rpc("get_receipt", { session_id: sid });
+        assert.equal(rec.resp["ok"], true, sid);
+        const result = rec.resp["result"] as Record<string, unknown>;
+        const checks = (result["checks"] as Array<Record<string, unknown>>) ?? [];
+        if (c.expectedExit === null) {
+          assert.equal(
+            checks.length,
+            0,
+            `${sid} must not fabricate check: ${JSON.stringify(checks)}`,
+          );
+        } else if (c.expectedExit === 0) {
+          assert.equal(checks.length, 1, `${sid} must keep explicit pass check`);
+          assert.equal(checks[0]?.["status"], "observed_pass");
+        } else {
+          assert.equal(checks.length, 1, `${sid} must keep explicit failure check`);
+          assert.equal(checks[0]?.["status"], "observed_failure");
+        }
+      }
+    }
+    sock.destroy();
+  } finally {
+    if (cleanup) cleanup();
+    if (daemon) await hardKillProcess(daemon);
+    if (prevSpool === undefined) delete process.env["AWR_OPENCODE_SPOOL"];
+    else process.env["AWR_OPENCODE_SPOOL"] = prevSpool;
     await rm(tmp, { recursive: true, force: true }).catch(() => undefined);
   }
 });

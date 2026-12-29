@@ -884,11 +884,15 @@ fn get_shell_last_error() -> Option<String> {
 
 fn normalize_pipe_name(raw: &str) -> String {
     let trimmed = raw.trim();
-    if trimmed.len() >= 9 && trimmed[..9].eq_ignore_ascii_case(r"\\.\pipe\") {
-        trimmed[9..].to_string()
-    } else {
-        trimmed.to_string()
+    const PREFIX: &str = r"\\.\pipe\";
+    if let Some(prefix) = trimmed.get(..PREFIX.len()) {
+        if prefix.eq_ignore_ascii_case(PREFIX) {
+            if let Some(rest) = trimmed.get(PREFIX.len()..) {
+                return rest.to_string();
+            }
+        }
     }
+    trimmed.to_string()
 }
 
 fn can_manage_system_integrations(pipe_name: &str) -> bool {
@@ -6880,6 +6884,28 @@ mod tests {
             load_notch_prefs("awr-first-run-unit"),
             NotchPrefs::default()
         );
+    }
+
+    #[test]
+    fn normalize_pipe_name_handles_unicode_short_default_and_mixed_case_prefix() {
+        assert_eq!(normalize_pipe_name("abcdefghé"), "abcdefghé");
+        assert!(!can_manage_system_integrations("abcdefghé"));
+        assert_eq!(normalize_pipe_name("abc"), "abc");
+        assert!(!can_manage_system_integrations("abc"));
+        assert_eq!(
+            normalize_pipe_name("agent-work-receipt"),
+            "agent-work-receipt"
+        );
+        assert_eq!(
+            normalize_pipe_name("  agent-work-receipt  "),
+            "agent-work-receipt"
+        );
+        assert_eq!(
+            normalize_pipe_name(r"  \\.\PiPe\agent-work-receipt  "),
+            "agent-work-receipt"
+        );
+        assert_eq!(normalize_pipe_name(r"\\.\PiPe\abcdefghé"), "abcdefghé");
+        assert!(!can_manage_system_integrations(r"\\.\PiPe\abcdefghé"));
     }
 
     #[test]

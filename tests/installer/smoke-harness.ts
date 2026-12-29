@@ -224,6 +224,16 @@ export class Vfs {
 
   rmSync = (filePath: string): void => this.remove(filePath);
 
+  rmdirSync = (dirPath: string): void => {
+    const children = this.readdirSync(dirPath) as string[];
+    if (children.length > 0) {
+      const error = new Error(`not empty: ${dirPath}`);
+      (error as NodeJS.ErrnoException).code = "ENOTEMPTY";
+      throw error;
+    }
+    this.remove(dirPath);
+  };
+
   realpathSync: ((filePath: string) => string) & { native: (filePath: string) => string } =
     Object.assign((filePath: string) => filePath, { native: (filePath: string) => filePath });
 
@@ -514,7 +524,31 @@ export class VirtualWindows {
     for (const child of [...this.children.values()]) {
       if (child.executablePath.toLowerCase().startsWith(prefix)) this.finishChild(child);
     }
-    this.vfs.remove(dir);
+    this.vfs.remove(path.win32.join(dir, "webview2-profile"));
+    for (const rel of GUARD_CONSTANTS.REQUIRED_INSTALL_FILES) {
+      this.vfs.remove(path.win32.join(dir, ...rel.split("/")));
+    }
+    for (const sub of ["plugins\\opencode", "plugins", "tools"]) {
+      const subDir = path.win32.join(dir, sub);
+      if (this.vfs.existsSync(subDir) && (this.vfs.readdirSync(subDir) as string[]).length === 0) {
+        this.vfs.remove(subDir);
+      }
+    }
+    if (Vfs.key(dir) === Vfs.key(this.realDataDir)) {
+      for (const name of [
+        "journal.sqlite",
+        "journal.sqlite-wal",
+        "journal.sqlite-shm",
+        "opencode-spool.jsonl",
+        "opencode-spool.jsonl.1",
+        "notch-prefs.json",
+      ]) {
+        this.vfs.remove(path.win32.join(dir, name));
+      }
+    }
+    if (this.vfs.existsSync(dir) && (this.vfs.readdirSync(dir) as string[]).length === 0) {
+      this.vfs.remove(dir);
+    }
     this.deleteKey(s["uninstallKey"]!);
     this.deleteKey(s["appKey"]!);
     this.deleteValue(s["runKey"]!, s["runValue"]!);
@@ -672,7 +706,9 @@ export class VirtualWindows {
       "awr-bridge.js",
     );
     const installedPlugin = path.win32.join(installDir, "plugins", "opencode", "awr-bridge.js");
+    let status = 0;
     let stdout = "";
+    let stderr = "";
     if (exe === "C:\\iso\\installer\\AgentWorkReceipt-Setup.exe") {
       this.hooks.beforeInstall?.(exe, args, this);
       this.uninstallerRevision = "v1";
@@ -692,12 +728,41 @@ export class VirtualWindows {
         stdout = "installed, matches bundled copy\nAWR_OPENCODE_PLUGIN=present\n";
       } else if (args.includes("remove")) {
         this.helperCalls.remove++;
-        this.vfs.remove(fakePlugin);
-        this.deleteValue(s["appKey"]!, "InstalledOpenCodePlugin");
+        const sourceContent = this.vfs.readFileSync(installedPlugin);
+        const recorded = this.getValue(s["appKey"]!, "InstalledOpenCodePlugin");
+        const recordedPath = recorded ? String(recorded.value) : "";
+        if (!this.vfs.existsSync(fakePlugin)) {
+          this.deleteValue(s["appKey"]!, "InstalledOpenCodePlugin");
+          stdout = "AWR_OPENCODE_PLUGIN=missing\n";
+        } else if (
+          !args.includes("-Force") &&
+          (!recordedPath || Vfs.key(recordedPath) !== Vfs.key(fakePlugin))
+        ) {
+          status = 1;
+          stderr =
+            "AWR_PLUGIN_ERROR Not removing a plugin this app did not record installing. Use 'remove -Force' to remove it anyway.\n";
+        } else if (
+          !args.includes("-Force") &&
+          this.vfs.readFileSync(fakePlugin) !== sourceContent
+        ) {
+          status = 1;
+          stderr =
+            "AWR_PLUGIN_ERROR The installed plugin differs from the bundled copy. Use 'remove -Force' to back it up and remove it.\n";
+        } else {
+          this.vfs.remove(fakePlugin);
+          this.deleteValue(s["appKey"]!, "InstalledOpenCodePlugin");
+          stdout = "AWR_OPENCODE_PLUGIN=removed\n";
+        }
       } else if (args.includes("install")) {
         this.helperCalls.install++;
-        this.vfs.addFile(fakePlugin, this.vfs.readFileSync(installedPlugin));
-        this.setValue(s["appKey"]!, "InstalledOpenCodePlugin", "String", fakePlugin);
+        const sourceContent = this.vfs.readFileSync(installedPlugin);
+        const identical =
+          this.vfs.existsSync(fakePlugin) && this.vfs.readFileSync(fakePlugin) === sourceContent;
+        if (!identical) {
+          this.vfs.addFile(fakePlugin, sourceContent);
+          this.setValue(s["appKey"]!, "InstalledOpenCodePlugin", "String", fakePlugin);
+        }
+        stdout = "AWR_OPENCODE_PLUGIN=installed\n";
       }
     } else if (exe === "powershell.exe") {
       if (args.includes("-Check")) {
@@ -714,7 +779,7 @@ export class VirtualWindows {
         stdout = "SETUP_RESULT=ok\n";
       }
     }
-    return { status: 0, stdout, stderr: "" };
+    return { status, stdout, stderr };
   };
 
   readonly spawn = (
@@ -858,6 +923,7 @@ export async function runRealSmokeEntrypoint(
     readdirSync: vfs.readdirSync,
     readFileSync: virtualReadFileSync,
     realpathSync: vfs.realpathSync,
+    rmdirSync: vfs.rmdirSync,
     rmSync: vfs.rmSync,
     openSync: vfs.openSync,
     writeFileSync: vfs.writeFileSync,

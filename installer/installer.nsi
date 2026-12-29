@@ -333,14 +333,38 @@ Section "Uninstall"
   Delete "$INSTDIR\LICENSE"
   Delete "$INSTDIR\THIRD_PARTY_NOTICES.md"
 
-  ; Local receipt data (only present in $INSTDIR for the default per-user
-  ; install location %LOCALAPPDATA%\AgentWorkReceipt).
+  ; Only remove known receipt data files when uninstalling from the default
+  ; per-user location (%LOCALAPPDATA%\AgentWorkReceipt). Custom install
+  ; directories may contain unrelated files with the same names.
+  StrCmp $INSTDIR "" un_data_done
+  StrCmp $LOCALAPPDATA "" un_data_done
+  ClearErrors
+  GetFullPathName $R1 "$INSTDIR"
+  IfErrors un_data_done
+  GetFullPathName $R2 "$LOCALAPPDATA\AgentWorkReceipt"
+  IfErrors un_data_done
+  StrCmp $R1 "" un_data_done
+  StrCmp $R2 "" un_data_done
+  StrCpy $R3 $R1 1 -1
+  ${While} $R3 == "\"
+    StrCpy $R1 $R1 -1
+    StrCmp $R1 "" un_data_done
+    StrCpy $R3 $R1 1 -1
+  ${EndWhile}
+  StrCpy $R3 $R2 1 -1
+  ${While} $R3 == "\"
+    StrCpy $R2 $R2 -1
+    StrCmp $R2 "" un_data_done
+    StrCpy $R3 $R2 1 -1
+  ${EndWhile}
+  StrCmp $R1 $R2 0 un_data_done
   Delete "$INSTDIR\journal.sqlite"
   Delete "$INSTDIR\journal.sqlite-wal"
   Delete "$INSTDIR\journal.sqlite-shm"
   Delete "$INSTDIR\opencode-spool.jsonl"
   Delete "$INSTDIR\opencode-spool.jsonl.1"
   Delete "$INSTDIR\notch-prefs.json"
+  un_data_done:
 
   Delete "$INSTDIR\uninstall.exe"
   RMDir "$INSTDIR"

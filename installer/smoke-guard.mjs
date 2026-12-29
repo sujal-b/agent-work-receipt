@@ -764,6 +764,7 @@ export function snapshotInstalledComponents(root, io = {}) {
   const lstat = io.lstatSync ?? lstatSync;
   const readdir = io.readdirSync ?? readdirSync;
   const readFile = io.readFileSync ?? readFileSync;
+  const expectedDataFiles = new Set(io.expectedDataFiles ?? []);
   const entries = Object.create(null);
   const rootStat = lstat(root);
   if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) {
@@ -779,6 +780,9 @@ export function snapshotInstalledComponents(root, io = {}) {
         if (!st.isDirectory()) throw new Error("UNVERIFIABLE webview2-profile type");
         continue;
       }
+      if (!relative && expectedDataFiles.has(name) && !st.isFile()) {
+        throw new Error(`UNVERIFIABLE expected data file ${rel} is not a regular file`);
+      }
       if (st.isDirectory()) {
         entries[rel] = `directory:dev=${identityPart(st.dev)};ino=${identityPart(st.ino)}`;
         walk(full, rel);
@@ -791,8 +795,13 @@ export function snapshotInstalledComponents(root, io = {}) {
     }
   };
   walk(root, "");
+  for (const name of expectedDataFiles) {
+    if (!entries[name]?.startsWith("file:")) {
+      throw new Error(`UNVERIFIABLE expected data file missing: ${name}`);
+    }
+  }
   const files = Object.keys(entries)
-    .filter((rel) => entries[rel].startsWith("file:"))
+    .filter((rel) => entries[rel].startsWith("file:") && !expectedDataFiles.has(rel))
     .sort((a, b) => a.localeCompare(b));
   if (
     JSON.stringify(files) !==

@@ -1316,6 +1316,30 @@ fn project_receipt(
                 {
                     continue;
                 }
+                if event.source.adapter_id == "workspace_git"
+                    && event.source.source_kind == "git_delta"
+                {
+                    // Keep Git deltas out of changed_paths; only apply their freshness
+                    // timestamp when a delta path matches earlier non-Git session evidence.
+                    let matches_prior = match payload.get("paths") {
+                        Some(Value::Array(paths)) => paths.iter().any(|entry| {
+                            entry
+                                .as_str()
+                                .filter(|s| !s.is_empty())
+                                .is_some_and(|p| changed_set.contains(p))
+                        }),
+                        Some(_) => {
+                            malformed_change_paths = true;
+                            false
+                        }
+                        None => false,
+                    };
+                    if matches_prior {
+                        change_stamps
+                            .push((event.session_id.clone(), parse_time_ms(&event.observed_at)));
+                    }
+                    continue;
+                }
                 change_stamps.push((event.session_id.clone(), parse_time_ms(&event.observed_at)));
                 match payload.get("paths") {
                     Some(Value::Array(paths)) => {
@@ -1613,9 +1637,6 @@ fn generate_resume_prompt(
             if d.files_changed > 12 {
                 lines.push(format!("  - ... +{} more file(s)", d.files_changed - 12));
             }
-            if d.truncated {
-                lines.push("  - (file list truncated; totals cover all files)".to_string());
-            }
         } else if !p.changed_paths.is_empty() {
             lines.push(format!(
                 "- Observed changed paths ({}):",
@@ -1626,6 +1647,11 @@ fn generate_resume_prompt(
             }
         } else {
             lines.push("- Workspace delta: clean / no local edits observed.".to_string());
+        }
+        if d.truncated {
+            lines.push(
+                "  - (File list may be incomplete. Totals cover the scoped snapshot.)".to_string(),
+            );
         }
     } else if !p.changed_paths.is_empty() {
         lines.push(format!(
@@ -1754,9 +1780,6 @@ fn generate_handoff(p: &ReceiptProjection, title: &str, diff: Option<&GitDiffSna
         if d.files_changed > 12 {
             lines.push(format!("  - ... +{} more file(s)", d.files_changed - 12));
         }
-        if d.truncated {
-            lines.push("  - (file list truncated; totals cover all files)".to_string());
-        }
     } else if !p.changed_paths.is_empty() {
         for path in &p.changed_paths {
             lines.push(format!("- {}", sanitize_export_field(path)));
@@ -1766,6 +1789,11 @@ fn generate_handoff(p: &ReceiptProjection, title: &str, diff: Option<&GitDiffSna
     } else {
         lines.push(
             "- Workspace delta: not observed (no git snapshot for this session).".to_string(),
+        );
+    }
+    if diff.is_some_and(|d| d.truncated) {
+        lines.push(
+            "  - (File list may be incomplete. Totals cover the scoped snapshot.)".to_string(),
         );
     }
     lines.push(String::new());
@@ -1936,6 +1964,7 @@ struct AppendOutcome {
     inserted: usize,
     duplicates: usize,
     rejected: Vec<Value>,
+    storage_failed: bool,
 }
 
 enum Journal {
@@ -2143,6 +2172,7 @@ impl Journal {
                 let mut inserted = 0usize;
                 let mut duplicates = 0usize;
                 let mut rejected: Vec<Value> = Vec::new();
+                let mut storage_failed = false;
                 let mut events = store.events.lock().unwrap();
                 let mut ids = store.ids.lock().unwrap();
                 let mut cache = store.cache.lock().unwrap();
@@ -2201,6 +2231,7 @@ impl Journal {
                                 rejected
                                     .push(json!({"event_id": stored.event_id, "reason": reason}));
                             }
+                            storage_failed = true;
                         }
                     }
                 }
@@ -2208,6 +2239,7 @@ impl Journal {
                     inserted,
                     duplicates,
                     rejected,
+                    storage_failed,
                 }
             }
             #[cfg(feature = "sqlite")]
@@ -2218,6 +2250,7 @@ impl Journal {
                 let mut rejected: Vec<Value> = Vec::new();
                 let mut touched: HashSet<String> = HashSet::new();
                 let mut committed = false;
+                let mut storage_failed = false;
                 match conn.transaction() {
                     Ok(tx) => {
                         {
@@ -2230,6 +2263,7 @@ impl Journal {
                                         inserted: 0,
                                         duplicates: 0,
                                         rejected: vec![json!({"event_id": "", "reason": format!("sqlite_prepare_failed: {e}")})],
+                                        storage_failed: true,
                                     };
                                 }
                             };
@@ -2246,20 +2280,34 @@ impl Journal {
                                         continue;
                                     }
                                 };
-                                match stmt.execute(rusqlite::params![ev.event_id, ev.session_id, ev.observed_at, text]) {
+                                match stmt.execute(rusqlite::params![
+                                    ev.event_id,
+                                    ev.session_id,
+                                    ev.observed_at,
+                                    text
+                                ]) {
                                     Ok(1) => {
                                         inserted += 1;
                                         touched.insert(ev.session_id.clone());
                                     }
                                     Ok(_) => duplicates += 1,
-                                    Err(e) => rejected.push(json!({"event_id": ev.event_id, "reason": format!("sqlite_insert_failed: {e}")})),
+                                    Err(e) => {
+                                        rejected.push(json!({"event_id": ev.event_id, "reason": format!("sqlite_insert_failed: {e}")}));
+                                        storage_failed = true;
+                                        break;
+                                    }
                                 }
                             }
                         }
-                        match tx.commit() {
-                            Ok(()) => committed = true,
-                            Err(e) => {
-                                rejected.push(json!({"event_id": "", "reason": format!("sqlite_commit_failed: {e}")}));
+                        if storage_failed {
+                            let _ = tx.rollback();
+                        } else {
+                            match tx.commit() {
+                                Ok(()) => committed = true,
+                                Err(e) => {
+                                    rejected.push(json!({"event_id": "", "reason": format!("sqlite_commit_failed: {e}")}));
+                                    storage_failed = true;
+                                }
                             }
                         }
                     }
@@ -2267,6 +2315,7 @@ impl Journal {
                         rejected.push(
                             json!({"event_id": "", "reason": format!("sqlite_tx_failed: {e}")}),
                         );
+                        storage_failed = true;
                     }
                 }
                 if !committed {
@@ -2285,6 +2334,7 @@ impl Journal {
                     inserted,
                     duplicates,
                     rejected,
+                    storage_failed,
                 }
             }
         }
@@ -4820,6 +4870,172 @@ mod tests {
     }
 
     #[test]
+    fn project_receipt_excludes_git_delta_paths_and_stales_only_matching_prior_evidence() {
+        let mk_change = |id: &str, sid: &str, adapter: &str, kind: &str, at: &str, paths: Value| {
+            EventEnvelope {
+                event_id: id.to_string(),
+                source: EventSource {
+                    adapter_id: adapter.to_string(),
+                    source_kind: kind.to_string(),
+                    source_ref_hash: format!("ref-{id}"),
+                    ..Default::default()
+                },
+                session_id: sid.to_string(),
+                observed_at: at.to_string(),
+                source_at: Some(at.to_string()),
+                provenance: "P".to_string(),
+                event_type: "workspace.change_observed".to_string(),
+                payload: json!({"paths": paths, "change_kind": "modified"}),
+                ..Default::default()
+            }
+        };
+        let pass_check = EventEnvelope {
+            event_id: "chk1".to_string(),
+            source: EventSource {
+                adapter_id: "opencode".to_string(),
+                source_kind: "plugin_spool".to_string(),
+                source_ref_hash: "ref-chk1".to_string(),
+                ..Default::default()
+            },
+            session_id: "ses_a".to_string(),
+            observed_at: "2026-12-16T10:02:00Z".to_string(),
+            source_at: Some("2026-12-16T10:02:00Z".to_string()),
+            provenance: "A".to_string(),
+            event_type: "check.result_reported".to_string(),
+            payload: json!({"runner": "npm test", "result": "passed", "exit_code": 0}),
+            ..Default::default()
+        };
+        let a_edit = mk_change(
+            "e1",
+            "ses_a",
+            "opencode",
+            "plugin_spool",
+            "2026-12-16T10:01:00Z",
+            json!([r"C:\repo\a.ts"]),
+        );
+        let unrelated_delta = mk_change(
+            "d1",
+            "ses_a",
+            "workspace_git",
+            "git_delta",
+            "2026-12-16T10:03:00Z",
+            json!(["b.ts", "other.ts"]),
+        );
+        let proj_unrelated = project_receipt(
+            &[a_edit.clone(), pass_check.clone(), unrelated_delta],
+            1,
+            None,
+        );
+        assert_eq!(proj_unrelated.changed_paths, vec![r"C:\repo\a.ts"]);
+        assert_eq!(proj_unrelated.checks.len(), 1);
+        assert_eq!(proj_unrelated.checks[0].freshness, "current");
+        assert_eq!(proj_unrelated.checks[0].status, "observed_pass");
+
+        let mixed_delta = mk_change(
+            "d2",
+            "ses_a",
+            "workspace_git",
+            "git_delta",
+            "2026-12-16T10:04:00Z",
+            json!([r"C:\repo\a.ts", r"C:\repo\b.ts"]),
+        );
+        let proj_mixed = project_receipt(&[a_edit, pass_check, mixed_delta], 2, None);
+        assert_eq!(proj_mixed.changed_paths, vec![r"C:\repo\a.ts"]);
+        assert_eq!(proj_mixed.checks.len(), 1);
+        assert_eq!(proj_mixed.checks[0].freshness, "stale");
+        assert_eq!(proj_mixed.checks[0].status, "stale");
+
+        let empty_delta = mk_change(
+            "d3",
+            "ses_empty",
+            "workspace_git",
+            "git_delta",
+            "2026-12-16T10:05:00Z",
+            json!(["b.ts"]),
+        );
+        let proj_empty = project_receipt(&[empty_delta], 1, None);
+        assert!(proj_empty.changed_paths.is_empty());
+    }
+
+    #[test]
+    fn handoff_and_resume_warn_on_truncated_scoped_snapshot_even_with_zero_files() {
+        let mut proj = project_receipt(&[], 1, None);
+        proj.session_id = "ses_trunc".to_string();
+        proj.lifecycle = "active".to_string();
+        proj.lifecycle_certainty = "explicit".to_string();
+        proj.health = "healthy".to_string();
+        proj.changed_paths = vec!["src/missing_201.ts".to_string()];
+
+        let mut empty_proj = project_receipt(&[], 1, None);
+        empty_proj.session_id = "ses_empty".to_string();
+        empty_proj.lifecycle = "active".to_string();
+        empty_proj.lifecycle_certainty = "explicit".to_string();
+        empty_proj.health = "healthy".to_string();
+
+        let zero_partial = GitDiffSnapshot {
+            branch: Some("main".to_string()),
+            added: 0,
+            deleted: 0,
+            files_changed: 0,
+            files: Vec::new(),
+            truncated: true,
+            computed_at: "2026-12-16T10:00:00Z".to_string(),
+        };
+        let warning = "File list may be incomplete. Totals cover the scoped snapshot.";
+        let handoff_zero = generate_handoff(&proj, "Truncated Zero", Some(&zero_partial));
+        let resume_zero = generate_resume_prompt(
+            &proj,
+            Some("Truncated Zero"),
+            Some("opencode"),
+            Some(&zero_partial),
+        );
+        assert!(handoff_zero.contains(warning), "{handoff_zero}");
+        assert!(resume_zero.contains(warning), "{resume_zero}");
+        assert!(!handoff_zero.contains("totals cover all files"));
+        assert!(!resume_zero.contains("totals cover all files"));
+
+        let nonzero_partial = GitDiffSnapshot {
+            branch: Some("main".to_string()),
+            added: 5,
+            deleted: 2,
+            files_changed: 1,
+            files: vec![GitDiffFileStat {
+                path: "src/a.ts".to_string(),
+                added: 5,
+                deleted: 2,
+                binary: false,
+                patch: None,
+            }],
+            truncated: true,
+            computed_at: "2026-12-16T10:00:00Z".to_string(),
+        };
+        let handoff_nz = generate_handoff(&proj, "Truncated One", Some(&nonzero_partial));
+        let resume_nz = generate_resume_prompt(
+            &proj,
+            Some("Truncated One"),
+            Some("opencode"),
+            Some(&nonzero_partial),
+        );
+        assert!(handoff_nz.contains(warning), "{handoff_nz}");
+        assert!(resume_nz.contains(warning), "{resume_nz}");
+        assert!(handoff_nz.contains("+5 / -2 across 1 file(s)"));
+        assert!(resume_nz.contains("+5 / -2 across 1 file(s)"));
+
+        let clean_empty = GitDiffSnapshot {
+            truncated: false,
+            ..zero_partial
+        };
+        assert!(!generate_handoff(&empty_proj, "Empty", Some(&clean_empty)).contains(warning));
+        assert!(!generate_resume_prompt(
+            &empty_proj,
+            Some("Empty"),
+            Some("opencode"),
+            Some(&clean_empty),
+        )
+        .contains(warning));
+    }
+
+    #[test]
     fn journal_is_cold_empty_requires_zero_events_and_no_clear_marker() {
         let _meta_guard = lock_opencode_meta_tests();
         let nanos = std::time::SystemTime::now()
@@ -5372,6 +5588,91 @@ mod tests {
         assert!(!left.contains("ses_old_done"));
         assert!(left.contains("ses_old_live"));
         assert!(left.contains("ses_recent_done"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(feature = "sqlite")]
+    fn sqlite_append_envelopes_rolls_back_entire_batch_on_insert_error() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "awr-sqlite-rollback-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("journal.sqlite");
+        let journal = Journal::open(&path.to_string_lossy()).unwrap();
+        let Journal::Sqlite(ref store) = journal else {
+            panic!("expected sqlite journal");
+        };
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER abort_batch_item BEFORE INSERT ON events \
+                 WHEN NEW.envelope_json LIKE '%abort_me%' \
+                 BEGIN SELECT RAISE(ABORT, 'injected_batch_abort'); END;",
+            )
+            .unwrap();
+        let mk = |id: &str, payload: Value| EventEnvelope {
+            event_id: id.to_string(),
+            session_id: "ses_rollback".to_string(),
+            observed_at: now_iso(),
+            provenance: "P".to_string(),
+            event_type: "session.activity_observed".to_string(),
+            payload_hash: payload_hash(&payload),
+            payload,
+            redaction_state: "no-sensitive-fields".to_string(),
+            ..Default::default()
+        };
+        let valid = mk("rb-1", json!({"tag": "ok"}));
+        let abort_ev = mk("rb-2", json!({"tag": "abort_me"}));
+        let failed = journal.append_envelopes(&[valid.clone(), abort_ev.clone()]);
+        assert!(
+            failed.storage_failed,
+            "insert abort must set storage_failed"
+        );
+        assert_eq!(failed.inserted, 0, "rolled-back batch must count 0 inserts");
+        assert_eq!(failed.duplicates, 0);
+        assert!(!failed.rejected.is_empty());
+        assert!(
+            journal.all_events().unwrap().is_empty(),
+            "earlier row in failed batch must be rolled back"
+        );
+        assert!(
+            !store
+                .cache
+                .lock()
+                .unwrap()
+                .dirty_sessions
+                .contains("ses_rollback"),
+            "rolled-back batch must not invalidate cache"
+        );
+
+        let mut bad_hash = mk("rb-bad", json!({"tag": "tampered"}));
+        bad_hash.payload_hash = "0000".to_string();
+        let validation = journal.append_envelopes(&[bad_hash]);
+        assert!(
+            !validation.storage_failed,
+            "validation rejection must stay distinct from storage failure"
+        );
+        assert_eq!(validation.rejected.len(), 1);
+
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TRIGGER abort_batch_item;")
+            .unwrap();
+        let retried = journal.append_envelopes(&[valid, abort_ev]);
+        assert!(!retried.storage_failed);
+        assert_eq!(retried.inserted, 2);
+        assert!(retried.rejected.is_empty());
+        assert_eq!(journal.all_events().unwrap().len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

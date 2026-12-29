@@ -51,12 +51,21 @@ permissions, answers forms, edits OpenCode configuration, or writes to OpenCode 
   output alone. Check states are phrased conservatively: `Observed pass`, `Observed failure`,
   `Agent-claimed pass`, `Agent-claimed failure`, `Stale`, `No check observed`, `Unclear`.
 - A check becomes `Stale` when a workspace edit is observed after the check started.
-- Commands that do not match a recognized check runner, or that mask failure (`|| true`, `|| :`,
-  `; true`, `; exit 0`, `&& true`, etc.), never produce `Observed pass`.
+- Commands that do not match a recognized check runner at the leading executable/argument tokens,
+  contain newlines or shell control operators (`|`, `&`, `;`, `` ` ``, `$(`), or mask failure
+  (`|| true`, `|| :`, `; true`, `; exit 0`, `&& true`, etc.), never produce `Observed pass` or
+  `"Running tests"` activity labels.
+- Shell tool completions without an explicit integer exit code emit `null` (never a synthesized
+  `0` or `1`) and produce no check result; in the TypeScript reducer, they clear only a matching
+  running check while keeping the activity and earlier independent checks intact.
 - Lifecycle, connection state, and evidence are separate state machines. Losing the daemon or
   event stream never fabricates completion or overwrites a known `Needs approval` /
   `Input required` waiting state.
 - Child sessions (`parentID`) keep the parent active or waiting while a child is running.
+- On a transient journal write failure during spool ingestion, SQLite insert batches roll back without invalidating caches, the spool cursor stays immediately before the failed line (keeping rotated tails ahead of the replacement file), and session-start/title/workspace/metadata updates wait until a later watcher poll succeeds. Permanent validation rejections count errors without pinning the cursor.
+- On a transient journal write failure during OpenCode database ingestion (either `session_v2` or legacy `session`), the failed row's cursor and that database's file stamp are not updated, and failed already-selected cold-start IDs are retained per database for retry on the next poll even when `journal.is_cold_empty()` becomes false or the source database timestamp is unchanged. Pending cold-start IDs clear after success, dismissal, source deletion, or spool takeover.
+- Git corroboration (`git_delta`) intersects detected repository changes with each session's own previously observed non-Git edit paths and emits the matched original session path spelling. Receipt projection keeps `git_delta` out of `changed_paths` and applies its freshness timestamp only when a delta path matches earlier independent evidence.
+- When `git status` yields more than 200 distinct valid paths, the snapshot stays capped at 200 paths and marks truncation explicitly (propagated to nonempty scoped sessions with unresolved paths, and surfaced in both handoff and resume exports even when zero files matched).
 - OpenCode `--standalone` sessions do not appear on the shared background service's SSE stream;
   they appear only in local history/database reads. The UI does not claim otherwise.
 
