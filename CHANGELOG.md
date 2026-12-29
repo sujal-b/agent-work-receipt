@@ -3,6 +3,35 @@
 All notable changes to **Agent Work Receipt — OpenCode Notch** are documented in
 this file.
 
+## [0.1.2] - 2026-12-29
+
+### Fixed
+- Custom-directory uninstall now preserves unrelated files when `$INSTDIR`
+  differs from `$LOCALAPPDATA\AgentWorkReceipt`.
+- Plugin helper (`tools/awr-opencode.ps1`) no longer claims ownership of a
+  pre-existing byte-identical plugin copy it did not install.
+- Daemon retries rejected spool and OpenCode SQLite journal writes without
+  dropping lines, duplicating events, or advancing cursors before persistence.
+- Bridge (`plugins/opencode/awr-bridge.js`) stops synthesizing missing shell
+  exit codes, batches subscription spool writes with backpressure and atomic
+  `.rotlock` rotation, and pins each instance to its setup-time spool path.
+- Check classification requires complete leading executable tokens without shell
+  control operators, and `session.tool.failed` SSE events preserve explicit
+  integer `exit`/`exitCode` metadata without fabricating missing exit codes.
+- Git corroboration and stale-check freshness are scoped to individual
+  sessions' observed edits, and truncated snapshots (>200 unique paths) are
+  flagged in receipts, handoffs, and resume prompts.
+- Notch pipe normalization handles Unicode, short, and mixed-case Windows pipe
+  prefixes without panicking.
+- Eliminated click-blocking padding, window jitter, black-card redraws, and
+  card polling flicker; added Per-Monitor DPI V2 sizing, layered shadow window,
+  adaptive overflow containment, fullscreen auto-hide, key-patched DOM updates,
+  and tightened UI copy.
+- Replaced recursive data-dir watching with filtered coalesced watching,
+  detached Git corroboration with backoff, normalized JSON-encoded model IDs,
+  and added conservative idle-only SQLite pruning and bounded LRU projection
+  caching.
+
 ## [0.1.1] - 2026-12-26
 
 ### Fixed
